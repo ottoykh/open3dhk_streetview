@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Open3DHK Street View (keyless)",
+  "version": "0.1.0",
+  "description": "Click Open3DHK to open Google Street View without an API key: 360 pano at its mesh-measured eye point over the mesh, neighbour road arrows, history within 5 m, rendered-view downloads.",
+  "permissions": ["offscreen"],
+  "host_permissions": [
+    "https://maps.googleapis.com/*",
+    "https://www.google.com/*",
+    "https://streetviewpixels-pa.googleapis.com/*"
+  ],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_title": "Open3DHK Street View panel" },
+  "content_scripts": [
+    {
+      "matches": ["https://3d.map.gov.hk/*"],
+      "js": ["guard.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://3d.map.gov.hk/*"],
+      "js": ["page.bundle.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://3d.map.gov.hk/*"],
+      "js": ["panel.bundle.js"],
+      "css": ["panel.css"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'self'" }
+}
