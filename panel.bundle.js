@@ -12,6 +12,38 @@
   const CB_CLIENT = "maps_sv.tactile";
   const ANTI_HIJACK = ")]}'";
 
+  // Lands Department Map API (XYZ basemap tiles, WGS84 / Web Mercator). The new domain is the
+  // current one; the old one stays as a fallback until it is retired on 15 March 2027.
+  // Documented at https://portal.csdi.gov.hk/csdi-webpage/apidoc/TopographicMapAPI
+  // and https://portal.csdi.gov.hk/csdi-webpage/apidoc/MapLabelAPI
+  const BASEMAP_HOSTS = [
+    "https://mapapi.hkmapservice.gov.hk",
+    "https://mapapi.geodata.gov.hk"
+  ];
+  const BASEMAP_PATH = "/gs/api/v1.0.0/xyz/basemap/WGS84";
+  // The label layer is a transparent PNG of place names, drawn over the basemap.
+  const LABEL_PATH = "/gs/api/v1.0.0/xyz/label/hk";
+  const LABEL_LANGUAGES = ["en", "tc", "sc"];
+  const BASEMAP_TILE_SIZE = 256;
+  const BASEMAP_MIN_ZOOM = 0;
+  const BASEMAP_MAX_ZOOM = 20;
+  const BASEMAP_ATTRIBUTION = "Map from Lands Department";
+  // LandsD building footprints (WFS / GeoJSON), for centroid labels near the viewpoint.
+  const WFS_BUILDING_URL =
+    "https://portal.csdi.gov.hk/server/services/common/landsd_rcd_1637211194312_35158/MapServer/WFSServer";
+  const WFS_ROAD_URL =
+    "https://portal.csdi.gov.hk/server/services/common/landsd_rcd_1637310758814_80061/MapServer/WFSServer";
+  const BUILDING_LABEL_RADIUS = 100;
+  const ROAD_LABEL_RADIUS = 150;
+  const ROAD_MAX_LABELS = 12;
+  // Building footprints are fetched and cached in larger area tiles (300 m radius around a
+  // 200 m grid node), then filtered per exact viewpoint for distance, bearing and occlusion.
+  const BUILDING_CACHE_TILE_RADIUS = 300;
+  const BUILDING_CACHE_GRID_METERS = 200;
+  // Open3DHK's own map imagery stays under the site's licence, so only the LandsD tiles
+  // carry an attribution line in the minimap.
+  const DEFAULT_LOCALE = "en";
+
   const errors = {
     noKey: "No Google API key is needed by this extension.",
     coordinates: "Enter a latitude between -90 and 90 and a longitude between -180 and 180.",
@@ -300,6 +332,31 @@
     return Math.hypot(lat, lng);
   }
 
+  // WGS84 meridian and parallel arc lengths per degree. The 111320 m/deg mean-radius constant the
+  // distance readouts use is 0.4% long in Hong Kong, which is 2 cm on a 5 m keyboard step; these
+  // make a moved metre the same length as a measured metre.
+  function metresPerDegree(latDeg) {
+    const a = 6378137, e2 = 0.00669437999014;
+    const s = Math.sin((Number(latDeg) * Math.PI) / 180);
+    const w = Math.sqrt(1 - e2 * s * s);
+    return [
+      (Math.PI / 180) * a * (1 - e2) / (w * w * w),
+      (Math.PI / 180) * a * Math.cos((Number(latDeg) * Math.PI) / 180) / w
+    ];
+  }
+
+  // Shift a geodetic position by local east/north metres (the eye's tangent plane).
+  function offsetByMetres(lat, lng, east, north) {
+    const [mLat, mLng] = metresPerDegree(lat);
+    return { lat: lat + north / mLat, lng: lng + east / mLng };
+  }
+
+  // Exact ground distance for the walk readout, in metres.
+  function preciseMetres(latFrom, lngFrom, latTo, lngTo) {
+    const [mLat, mLng] = metresPerDegree((latFrom + latTo) / 2);
+    return Math.hypot((latTo - latFrom) * mLat, (lngTo - lngFrom) * mLng);
+  }
+
   function angleDifference(a, b) {
     return Math.abs(((normalizeHeading(a) - normalizeHeading(b) + 540) % 360) - 180);
   }
@@ -323,14 +380,1012 @@
     return `streetview_${pano.panoId}_${stamp}_${suffix}.${extension}`;
   }
 
+  /* ---- LandsD basemap + label tiles (Web Mercator / WGS84 XYZ) ---- */
+
+  function labelLanguage(locale) {
+    const value = String(locale || DEFAULT_LOCALE).toLowerCase();
+    if (value.startsWith("tc") || value === "zh-hk" || value === "zh-mo" || value === "zh-hant") return "tc";
+    if (value.startsWith("sc") || value === "zh-cn" || value === "zh-sg" || value === "zh-hans") return "sc";
+    return "en";
+  }
+
+  function basemapTileUrl(z, x, y, options = {}) {
+    const host = BASEMAP_HOSTS[Number(options.hostIndex) || 0] || BASEMAP_HOSTS[0];
+    const zoom = Math.min(BASEMAP_MAX_ZOOM, Math.max(BASEMAP_MIN_ZOOM, Number(z)));
+    if (options.layer === "label") {
+      const lang = LABEL_LANGUAGES.includes(options.lang) ? options.lang : "en";
+      return `${host}${LABEL_PATH}/${lang}/WGS84/${zoom}/${x}/${y}.png`;
+    }
+    return `${host}${BASEMAP_PATH}/${zoom}/${x}/${y}.png`;
+  }
+
+  // Fractional XYZ tile coordinates for a WGS84 point at a given zoom.
+  function mercatorTile(lat, lng, zoom) {
+    const z = Math.min(BASEMAP_MAX_ZOOM, Math.max(BASEMAP_MIN_ZOOM, Number(zoom)));
+    const n = 2 ** z;
+    const fx = ((Number(lng) + 180) / 360) * n;
+    const rad = (Number(lat) * Math.PI) / 180;
+    const fy = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+    return { z, x: Math.floor(fx), y: Math.floor(fy), fx, fy };
+  }
+
+  // Ground resolution of a Web Mercator tile at this latitude and zoom, in metres / pixel.
+  function mercatorMetresPerPixel(lat, zoom) {
+    return (40075016.68557849 * Math.cos((Number(lat) * Math.PI) / 180)) /
+      (BASEMAP_TILE_SIZE * 2 ** Number(zoom));
+  }
+
+  /* Tiles needed to cover a north-up width x height minimap centred on lat/lng.
+   * cx/cy are world-pixel coordinates of the centre; a tile (x,y) goes at
+   * (x * T - cx + width/2, y * T - cy + height/2). */
+  function basemapPlan(options) {
+    const { lat, lng } = parseCoordinates(options.lat, options.lng);
+    const zoom = Math.min(BASEMAP_MAX_ZOOM, Math.max(BASEMAP_MIN_ZOOM, Math.round(Number(options.zoom ?? 16))));
+    const width = Math.max(1, Math.round(Number(options.width) || 240));
+    const height = Math.max(1, Math.round(Number(options.height) || 240));
+    const lang = labelLanguage(options.lang);
+    const includeLabels = options.includeLabels !== false;
+    const center = mercatorTile(lat, lng, zoom);
+    const cx = center.fx * BASEMAP_TILE_SIZE;
+    const cy = center.fy * BASEMAP_TILE_SIZE;
+    const left = cx - width / 2;
+    const top = cy - height / 2;
+    const minX = Math.floor(left / BASEMAP_TILE_SIZE);
+    const maxX = Math.floor((left + width - 1) / BASEMAP_TILE_SIZE);
+    const minY = Math.floor(top / BASEMAP_TILE_SIZE);
+    const maxY = Math.floor((top + height - 1) / BASEMAP_TILE_SIZE);
+    const tiles = [];
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let x = minX; x <= maxX; x += 1) {
+        tiles.push({
+          x, y, z: zoom,
+          layer: "basemap",
+          url: basemapTileUrl(zoom, x, y, { layer: "basemap", hostIndex: options.hostIndex })
+        });
+        if (includeLabels) {
+          tiles.push({
+            x, y, z: zoom,
+            layer: "label",
+            url: basemapTileUrl(zoom, x, y, { layer: "label", lang, hostIndex: options.hostIndex })
+          });
+        }
+      }
+    }
+    return {
+      zoom, width, height, lang, includeLabels, center: { lat, lng },
+      cx, cy, metresPerPixel: mercatorMetresPerPixel(lat, zoom),
+      attribution: BASEMAP_ATTRIBUTION, tiles
+    };
+  }
+
+  const COMPASS_POINTS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+
+  function compassPoint(heading) {
+    return COMPASS_POINTS[Math.round(normalizeHeading(heading) / 22.5) % 16];
+  }
+
+  // Match lensTan() in page.js: Cesium's fov is vertical in landscape, horizontal in portrait.
+  function fovDegrees(fovRad, aspect) {
+    const half = Number(fovRad) / 2;
+    const a = Number(aspect) > 0 ? Number(aspect) : 1;
+    const [tanH, tanV] = a >= 1
+      ? [Math.tan(half), Math.tan(half) / a]
+      : [Math.tan(half) * a, Math.tan(half)];
+    return { horizontal: (2 * Math.atan(tanH) * 180) / Math.PI, vertical: (2 * Math.atan(tanV) * 180) / Math.PI };
+  }
+
+  /* Everything worth keeping about a panorama, in one downloadable JSON document.
+   * All distances are metres, all angles degrees clockwise from true north. */
+  function metadataDocument(pano, extras = {}) {
+    if (!pano || !pano.panoId) throw new Error(errors.metadata);
+    const sizes = (pano.imageSizes || []).map(([height, width], zoom) => ({
+      zoom, width, height,
+      cols: Math.ceil(width / pano.tileSize.width),
+      rows: Math.ceil(height / pano.tileSize.height)
+    }));
+    const full = sizes[sizes.length - 1] || null;
+    return {
+      generator: "Open3DHK Street View (keyless)",
+      version: "0.2.0",
+      generatedAt: new Date().toISOString(),
+      panorama: {
+        panoId: pano.panoId,
+        latitude: pano.lat,
+        longitude: pano.lng,
+        poseHeading: pano.poseHeading,
+        lookBackHeading: pano.lookBackHeading ?? null,
+        headingCompass: compassPoint(pano.poseHeading),
+        pitchUp: pano.pitchUp ?? null,
+        roll: pano.roll ?? null,
+        elevationMeters: pano.elevation ?? null,
+        cameraHeightMeters: pano.cameraHeight ?? null,
+        countryCode: pano.countryCode ?? null,
+        captureDate: pano.captureDate ?? null,
+        address: pano.address || [],
+        source: pano.source ?? null,
+        copyright: pano.copyright ?? null
+      },
+      imagery: {
+        maxZoom: pano.maxZoom,
+        tileSize: pano.tileSize,
+        levels: sizes,
+        fullResolution: full ? { zoom: full.zoom, width: full.width, height: full.height, tiles: full.cols * full.rows } : null
+      },
+      navigation: {
+        linkCount: pano.linkCount ?? 0,
+        neighbours: (pano.neighbours || []).map(n => ({
+          panoId: n.panoId,
+          latitude: n.lat,
+          longitude: n.lng,
+          captureDate: n.captureDate ?? null,
+          distanceMeters: n.distanceMeters,
+          bearingFromPano: n.bearingFromPano,
+          linkBearing: n.linkBearing ?? null,
+          poseHeading: n.poseHeading ?? null
+        }))
+      },
+      view: extras.view || null,
+      basemap: extras.basemap || null,
+      buildingsWithinRadius: (extras.buildings || []).map(({ rings, blockShapes, allBlockShapes, ...rest }) => rest),
+      buildingRadiusMeters: extras.buildingRadiusMeters ?? BUILDING_LABEL_RADIUS,
+      notes: {
+        coordinateSystem: "WGS84",
+        headingConvention: "degrees clockwise from true north",
+        basemapAttribution: BASEMAP_ATTRIBUTION
+      }
+    };
+  }
+
+  /* ---- LandsD building footprints near the panorama (WFS / GeoJSON) ---- */
+
+  function buildingUrl(lat, lng, radiusMeters = BUILDING_LABEL_RADIUS, count = 600) {
+    const where = parseCoordinates(lat, lng);
+    const radius = Math.min(600, Math.max(1, Number(radiusMeters) || BUILDING_LABEL_RADIUS));
+    // Query a slightly wider envelope so footprints that cross the 20 m circle are included,
+    // then filter by centroid distance when parsing.
+    const dLat = (radius * 1.4) / 111320;
+    const dLng = (radius * 1.4) / (111320 * Math.cos((where.lat * Math.PI) / 180));
+    const lower = `${(where.lat - dLat).toFixed(6)} ${(where.lng - dLng).toFixed(6)}`;
+    const upper = `${(where.lat + dLat).toFixed(6)} ${(where.lng + dLng).toFixed(6)}`;
+    const filter = `<Filter><Intersects><PropertyName>SHAPE</PropertyName>` +
+      `<gml:Envelope srsName='EPSG:4326'><gml:lowerCorner>${lower}</gml:lowerCorner>` +
+      `<gml:upperCorner>${upper}</gml:upperCorner></gml:Envelope></Intersects></Filter>`;
+    const query = new URLSearchParams({
+      service: "wfs", request: "GetFeature", typenames: "Building",
+      outputFormat: "geojson", count: String(count), srsName: "EPSG:4326", filter
+    });
+    return `${WFS_BUILDING_URL}?${query}`;
+  }
+
+  function ringMeasure(ring) {
+    if (!Array.isArray(ring) || ring.length < 3) return null;
+    let area2 = 0, cx = 0, cy = 0;
+    for (let i = 0; i < ring.length - 1; i += 1) {
+      const a = ring[i], b = ring[i + 1];
+      if (!Array.isArray(a) || !Array.isArray(b) || !Number.isFinite(a[0]) || !Number.isFinite(a[1])
+        || !Number.isFinite(b[0]) || !Number.isFinite(b[1])) return null;
+      const cross = a[0] * b[1] - b[0] * a[1];
+      area2 += cross;
+      cx += (a[0] + b[0]) * cross;
+      cy += (a[1] + b[1]) * cross;
+    }
+    if (Math.abs(area2) < 1e-12) {
+      const n = ring.length - 1;
+      return {
+        lng: ring.slice(0, n).reduce((sum, p) => sum + p[0], 0) / n,
+        lat: ring.slice(0, n).reduce((sum, p) => sum + p[1], 0) / n,
+        area: 0
+      };
+    }
+    return { lng: cx / (3 * area2), lat: cy / (3 * area2), area: Math.abs(area2) / 2 };
+  }
+
+  function geometryCentroid(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return null;
+    const parts = geometry.type === "MultiPolygon" ? geometry.coordinates
+      : geometry.type === "Polygon" ? [geometry.coordinates] : [];
+    let sumLat = 0, sumLng = 0, sumArea = 0;
+    for (const polygon of parts) {
+      const ring = ringMeasure(polygon?.[0]);
+      if (!ring || ring.area <= 0) continue;
+      sumLat += ring.lat * ring.area;
+      sumLng += ring.lng * ring.area;
+      sumArea += ring.area;
+    }
+    if (sumArea > 0) return { lat: sumLat / sumArea, lng: sumLng / sumArea };
+    const first = ringMeasure(parts[0]?.[0]);
+    return first ? { lat: first.lat, lng: first.lng } : null;
+  }
+
+  function pointInRing(lat, lng, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+      const a = ring[i], b = ring[j];
+      if (!Array.isArray(a) || !Array.isArray(b)) continue;
+      if ((a[1] > lat) !== (b[1] > lat) && lng < ((b[0] - a[0]) * (lat - a[1])) / (b[1] - a[1]) + a[0]) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  // Shortest distance in metres from a WGS84 point to a GeoJSON Polygon or MultiPolygon,
+  // so a tower whose facade is 5 m away still counts even if its centroid is 40 m away.
+  function geometryDistanceMetres(geometry, lat, lng) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return Infinity;
+    const polygons = geometry.type === "MultiPolygon" ? geometry.coordinates
+      : geometry.type === "Polygon" ? [geometry.coordinates] : [];
+    const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+    const scaleY = 111320;
+    let best = Infinity;
+    for (const polygon of polygons) {
+      const ring = polygon?.[0];
+      if (!Array.isArray(ring) || ring.length < 3) continue;
+      if (pointInRing(lat, lng, ring)) return 0;
+      const pts = ring.map(p => [(p[0] - lng) * scaleX, (p[1] - lat) * scaleY]);
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+        best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+      }
+    }
+    return best;
+  }
+
+  function geometryRings(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return [];
+    const polygons = geometry.type === "MultiPolygon" ? geometry.coordinates
+      : geometry.type === "Polygon" ? [geometry.coordinates] : [];
+    return polygons.map(p => p?.[0]).filter(ring => Array.isArray(ring) && ring.length >= 3);
+  }
+
+  function parseBuildingBlocks(data, origin, radiusMeters = BUILDING_LABEL_RADIUS) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Math.min(600, Math.max(1, Number(radiusMeters) || BUILDING_LABEL_RADIUS));
+    if (!data || data.type !== "FeatureCollection" || !Array.isArray(data.features)) return [];
+    const blocks = [];
+    for (const feature of data.features) {
+      const p = feature?.properties || {};
+      const nameTC = typeof p.BuildingNameTC === "string" ? p.BuildingNameTC.trim() : "";
+      const nameEN = typeof p.BuildingNameEN === "string" ? p.BuildingNameEN.trim() : "";
+      // Unnamed footprints are still real walls: keep them as occluders so they shadow labelled
+      // buildings, but never annotate them.
+      const anonymous = !nameTC && !nameEN;
+      const centre = geometryCentroid(feature.geometry);
+      if (!centre) continue;
+      const rings = geometryRings(feature.geometry);
+      if (!rings.length) continue;
+      const distanceMeters = geometryDistanceMetres(feature.geometry, where.lat, where.lng);
+      if (distanceMeters > radius) continue;
+      blocks.push({
+        id: String(p.GmlID ?? p.OBJECTID ?? p.BuildingID ?? `${centre.lat},${centre.lng}`),
+        nameTC: nameTC || nameEN,
+        nameEN: nameEN || nameTC,
+        anonymous,
+        lat: centre.lat,
+        lng: centre.lng,
+        distanceMeters,
+        centroidDistanceMeters: metresBetween(where.lat, where.lng, centre.lat, centre.lng),
+        bearingFromPano: bearing(where.lat, where.lng, centre.lat, centre.lng),
+        baseHeight: Number.isFinite(p.BaseHeight) ? p.BaseHeight : null,
+        topHeight: Number.isFinite(p.TopHeight) ? p.TopHeight : null,
+        storeys: Number.isFinite(p.Storeys) ? p.Storeys : null,
+        blockType: p.BuildingBlockType || null,
+        rings
+      });
+    }
+    return blocks;
+  }
+
+  /* ---- 2D line-of-sight against building polygons ---- */
+
+  function pointInRingXY(x, y, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+      const a = ring[i], b = ring[j];
+      if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+    }
+    return inside;
+  }
+
+  function nearestOnRingsXY(x, y, rings) {
+    let best = { x, y, dist: 0 };
+    if (rings.some(ring => pointInRingXY(x, y, ring))) return best;
+    best.dist = Infinity;
+    for (const ring of rings) {
+      for (let i = 0; i < ring.length - 1; i += 1) {
+        const [ax, ay] = ring[i], [bx, by] = ring[i + 1];
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)));
+        const px = ax + t * dx, py = ay + t * dy;
+        const dist = Math.hypot(x - px, y - py);
+        if (dist < best.dist) best = { x: px, y: py, dist };
+      }
+    }
+    return best;
+  }
+
+  function segmentIntersection(a, b, c, d) {
+    const rx = b[0] - a[0], ry = b[1] - a[1];
+    const sx = d[0] - c[0], sy = d[1] - c[1];
+    const denom = rx * sy - ry * sx;
+    if (Math.abs(denom) < 1e-9) return null;
+    const qx = c[0] - a[0], qy = c[1] - a[1];
+    const t = (qx * sy - qy * sx) / denom;
+    const u = (qx * ry - qy * rx) / denom;
+    if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return [a[0] + t * rx, a[1] + t * ry];
+    return null;
+  }
+
+  function pointToSegmentDistance(p, a, b) {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
+  }
+
+  /* Exact 3D occlusion test: does the segment from the eye (0,0,0) to target point (x1,y1,z1)
+   * pass through prism p (local metric rings extruded zb..zt relative to eye) within the
+   * parameter interval [tMin, tMax]? Computes exact 2D crossing intervals of the segment with
+   * the footprint polygon, then intersects them with the height-slab interval [zb/z1, zt/z1]. */
+  const _prismTs = [];
+  function segmentCrossesPrism(p, x1, y1, z1, tMin, tMax) {
+    let tzLo = 0, tzHi = 1;
+    if (z1 > -1e-9 && z1 < 1e-9) {
+      if (p.zb > 0 || p.zt < 0) return false;
+    } else {
+      const inv = 1 / z1;
+      let a = p.zb * inv, b = p.zt * inv;
+      if (a > b) { const tmp = a; a = b; b = tmp; }
+      tzLo = a > 0 ? a : 0; tzHi = b < 1 ? b : 1;
+      if (tzLo > tzHi) return false;
+    }
+    const lo = tMin > tzLo ? tMin : tzLo, hi = tMax < tzHi ? tMax : tzHi;
+    if (lo >= hi - 1e-7) return false;
+    const ts = _prismTs;
+    ts.length = 0;
+    ts.push(lo, hi);
+    const rings = p.rings;
+    for (let r = 0; r < rings.length; r += 1) {
+      const ring = rings[r], n = ring.length;
+      for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+        const ax = ring[j][0], ay = ring[j][1];
+        const sx = ring[i][0] - ax, sy = ring[i][1] - ay;
+        const denom = x1 * sy - y1 * sx;
+        if (denom > -1e-12 && denom < 1e-12) continue;
+        const t = (ax * sy - ay * sx) / denom;
+        if (t <= lo || t >= hi) continue;
+        const u = (ax * y1 - ay * x1) / denom;
+        if (u >= 0 && u <= 1) ts.push(t);
+      }
+    }
+    ts.sort((a, b) => a - b);
+    for (let k = 0; k < ts.length - 1; k += 1) {
+      const ta = ts[k], tb = ts[k + 1];
+      if (tb - ta < 1e-7) continue;
+      const tm = (ta + tb) * 0.5, mx = x1 * tm, my = y1 * tm;
+      for (let r = 0; r < rings.length; r += 1) {
+        if (pointInRingXY(mx, my, rings[r])) return true;
+      }
+    }
+    return false;
+  }
+
+  /* Line-of-sight from the 3D eye point against every building's 3D prism volume (BaseHeight to
+   * TopHeight in the same datum as the label projection). Also tracks 2D polygon ray casting for
+   * candidate facade points and angular spans. An annotation is only kept when a 3D-unoccluded
+   * base-level anchor point on the building itself exists from this eye; otherwise it is removed. */
+  function filterVisibleBuildings(blocks, origin, labelRadius = BUILDING_LABEL_RADIUS, minFrontFraction = 0.35) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Number.isFinite(labelRadius) ? labelRadius : BUILDING_LABEL_RADIUS;
+    const scaleX = 111320 * Math.cos((where.lat * Math.PI) / 180);
+    const scaleY = 111320;
+    const groupKey = b => b.anonymous ? `anon:${b.id}` : (b.nameTC || b.nameEN.toUpperCase());
+
+    // LandsD BaseHeight/TopHeight are absolute mPD elevations, not heights above local ground
+    // (median BaseHeight measures 432 m at Victoria Peak against 4 m in Causeway Bay), while the
+    // caller's eyeHeight/groundHeight arrive either from Cesium (ellipsoid) or from Google (MSL).
+    // Only their difference - the camera's stand above the surface it was shot from - is free of
+    // datum, so anchor that stand to the median base of the surrounding buildings instead of to
+    // either absolute number.
+    const nearbyBases = [];
+    for (const b of blocks) {
+      if (Number.isFinite(b.baseHeight) && b.distanceMeters <= 60) nearbyBases.push(b.baseHeight);
+    }
+    nearbyBases.sort((a, b) => a - b);
+    const baseGround = nearbyBases.length ? nearbyBases[Math.floor(nearbyBases.length / 2)] : null;
+    const reported = Number.isFinite(origin.eyeHeight) && Number.isFinite(origin.groundHeight)
+      ? origin.eyeHeight - origin.groundHeight : null;
+    const stand = reported !== null && reported > 0 && reported < 12 ? reported : 2.5;
+    const groundEstimate = baseGround !== null ? baseGround
+      : (Number.isFinite(origin.groundHeight) ? origin.groundHeight : 0);
+    const eyeZ = groundEstimate + stand;
+
+    // Assign integer group ids so segments store a number rather than a string reference.
+    const groupIds = new Map();
+    const groupList = [];
+    const groupIdOf = key => {
+      let id = groupIds.get(key);
+      if (id === undefined) {
+        id = groupList.length;
+        groupIds.set(key, id);
+        groupList.push(key);
+      }
+      return id;
+    };
+
+    const rawSegs = [];
+    const insideGroup = new Set();
+    const prisms = [];
+
+    for (let bi = 0; bi < blocks.length; bi += 1) {
+      const b = blocks[bi];
+      const gid = groupIdOf(groupKey(b));
+      const localRings = b.rings.map(ring =>
+        ring.map(([lng, lat]) => [(lng - where.lng) * scaleX, (lat - where.lat) * scaleY]));
+      if (localRings.some(ring => pointInRingXY(0, 0, ring))) insideGroup.add(gid);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const ring of localRings) {
+        for (const [px, py] of ring) {
+          if (px < minX) minX = px; if (px > maxX) maxX = px;
+          if (py < minY) minY = py; if (py > maxY) maxY = py;
+        }
+      }
+      const base = Number.isFinite(b.baseHeight) ? b.baseHeight : groundEstimate;
+      const top = Number.isFinite(b.topHeight) ? Math.max(b.topHeight, base + 1.5) : base + 12;
+      prisms.push({
+        rings: localRings, zb: base - eyeZ, zt: top - eyeZ,
+        minX, maxX, minY, maxY, bi, baseAbs: base, gid, anon: !!b.anonymous
+      });
+      for (const ring of localRings) {
+        for (let k = 0; k < ring.length - 1; k += 1) {
+          const [x1, y1] = ring[k], [x2, y2] = ring[k + 1];
+          const sx = x2 - x1, sy = y2 - y1;
+          if (sx * sx + sy * sy < 1e-6) continue;
+          if (Math.max(x1, x2) < -radius || Math.min(x1, x2) > radius ||
+            Math.max(y1, y2) < -radius || Math.min(y1, y2) > radius) continue;
+          rawSegs.push(x1, y1, sx, sy, x1 * sy - y1 * sx, bi);
+        }
+      }
+    }
+    // Uniform angular rays (~0.4 deg) so visible facade anchors are evenly spaced in bearing.
+    const angles = [];
+    for (let a = 0; a < 360; a += 0.4) angles.push((a * Math.PI) / 180);
+
+    const segData = new Float64Array(rawSegs);
+
+    // Per ray: find each block's nearest wall intersection tNear. Since tNear is the first
+    // boundary crossing of that block along the ray, the open segment (0, tNear) never enters
+    // that block's own footprint (assuming eye is outside it), so self-prism never occludes it.
+    const byGroupCands = Array.from({ length: groupList.length }, () => []);
+    const byBlockHits = Array.from({ length: blocks.length }, () => []);
+    const blockHitCount = new Int32Array(blocks.length);
+    // Facade rays that reach the group's front wall vs those a nearer building actually leaves
+    // open: an annotation needs at least a third of the front-facing wall open to itself. Sides and
+    // rear may hide behind neighbours - the name is read off the wall that faces the street anyway.
+    const frontCount = new Int32Array(blocks.length);
+    const openCount = new Int32Array(blocks.length);
+    const allCount = new Int32Array(blocks.length);
+    const allOpen = new Int32Array(blocks.length);
+    const rayBest = new Map();
+    const nPrisms = prisms.length;
+    const isAnchorBlocked3D = (x, y, zAnchor, selfBi, selfGid) => {
+      const minX0 = x < 0 ? x : 0, maxX0 = x > 0 ? x : 0;
+      const minY0 = y < 0 ? y : 0, maxY0 = y > 0 ? y : 0;
+      for (let i = 0; i < nPrisms; i += 1) {
+        if (i === selfBi) continue;
+        const p = prisms[i];
+        // LandsD splits many buildings into several overlapping footprint polygons. Those
+        // wings are the building itself, so they must never hide it - only a different
+        // building in front can block the annotation.
+        if (selfGid !== undefined && p.gid === selfGid) continue;
+        // A footprint that contains the eye cannot hide anything: LandsD generalises dense
+        // blocks into coarse polygons (York House is 8 vertices over 110 x 170 m) that swallow
+        // the pavement, and every sight line starting inside such a volume reads as blocked,
+        // which silently removes all annotations at those viewpoints.
+        if (insideGroup.has(p.gid)) continue;
+        if (minX0 > p.maxX || maxX0 < p.minX || minY0 > p.maxY || maxY0 < p.minY) continue;
+        if (segmentCrossesPrism(p, x, y, zAnchor, 0.0008, 0.985)) return true;
+      }
+      return false;
+    };
+
+    for (const ang of angles) {
+      const dx = Math.cos(ang), dy = Math.sin(ang);
+      rayBest.clear();
+      for (let p = 0; p < segData.length; p += 6) {
+        const denom = dx * segData[p + 3] - dy * segData[p + 2];
+        if (denom > -1e-12 && denom < 1e-12) continue;
+        const t = segData[p + 4] / denom;
+        if (t <= 0.25 || t >= radius) continue;
+        const u = (segData[p] * dy - segData[p + 1] * dx) / denom;
+        if (u < -1e-7 || u > 1 + 1e-7) continue;
+        const bi = segData[p + 5];
+        const prev = rayBest.get(bi);
+        if (prev === undefined || t < prev) rayBest.set(bi, t);
+      }
+      if (!rayBest.size) continue;
+      // Nearest hit of every building group along this ray: a group that is hit further away
+      // than its own front wing is standing behind that wing and is not directly visible.
+      const groupBestT = new Map();
+      for (const [bi, t] of rayBest) {
+        const g = prisms[bi].gid;
+        const cur = groupBestT.get(g);
+        if (cur === undefined || t < cur) groupBestT.set(g, t);
+      }
+      for (const [bi, tNear] of rayBest) {
+        // Subsample every 2nd ray (~0.8 deg angular spacing) per block to halve 3D tests.
+        const cnt = blockHitCount[bi]++;
+        if (cnt % 2 !== 0) continue;
+        const pr = prisms[bi];
+        if (pr.anon || insideGroup.has(pr.gid)) continue;
+        const frontT = groupBestT.get(pr.gid);
+        const isFront = !(frontT !== undefined && tNear > frontT + 0.75); // else hidden behind its own wing
+        allCount[bi] += 1;
+        if (isFront) frontCount[bi] += 1;
+        const x = tNear * dx, y = tNear * dy;
+        // Names are read off the facade at street level, and a card never sits above the eye:
+        // anything higher floats off the wall it belongs to and is drawn against open sky. So the
+        // anchor is the building's own BaseHeight when that lies below the horizon, the rise below
+        // is capped to the same line, and a block whose base stands above it is not readable here.
+        const topAbs = pr.zt + eyeZ;
+        const maxLvl = Math.min(eyeZ - 0.5, topAbs);
+        const baseLvl = Math.min(pr.baseAbs, maxLvl);
+        let anchorAbs = baseLvl < pr.baseAbs - 1e-9
+          || isAnchorBlocked3D(x, y, baseLvl - eyeZ, bi, pr.gid) ? null : baseLvl;
+        // Fallback: walk up from the base and keep the lowest level that is genuinely open.
+        // Requiring only the ground contact reads as invisible far too often - a single neighbouring
+        // block a metre from the eye, whose LandsD polygon spills over the pavement, eclipses every
+        // base behind it.
+        for (let f = 0.25; anchorAbs === null && f <= 1.0001; f += 0.25) {
+          const lvl = Math.min(maxLvl, pr.baseAbs + (maxLvl - pr.baseAbs) * f);
+          if (lvl < pr.baseAbs - 1e-9) break;
+          if (!isAnchorBlocked3D(x, y, lvl - eyeZ, bi, pr.gid)) { anchorAbs = lvl; break; }
+        }
+        if (anchorAbs === null) continue;
+        allOpen[bi] += 1;
+        if (!isFront) continue; // own-wing-hidden walls may still cast shadows, but never anchor
+        openCount[bi] += 1;
+        const rec = { x, y, ang, bi, baseAbs: pr.baseAbs, lvl: anchorAbs };
+        byGroupCands[pr.gid].push(rec);
+        byBlockHits[bi].push(rec);
+      }
+    }
+
+    // Widest contiguous angular run of 3D-unoccluded hits (allow up to 0.85 deg sampling gaps),
+    // cut at the largest circular angle gap first so bearings near +/-180 deg never split.
+    const widest3DRun = rawList => {
+      if (!rawList || rawList.length < 2) return null;
+      const sorted = rawList.slice().sort((a, b) => a.ang - b.ang);
+      let cut = 0, maxGap = -1;
+      for (let i = 0; i < sorted.length; i += 1) {
+        const nextAng = i + 1 < sorted.length ? sorted[i + 1].ang : sorted[0].ang + Math.PI * 2;
+        const g = nextAng - sorted[i].ang;
+        if (g > maxGap) { maxGap = g; cut = (i + 1) % sorted.length; }
+      }
+      const baseAng = sorted[cut].ang;
+      const list = [];
+      for (let i = 0; i < sorted.length; i += 1) {
+        const src = sorted[(cut + i) % sorted.length];
+        let a = src.ang < baseAng ? src.ang + Math.PI * 2 : src.ang;
+        list.push({ ref: src, ang: a });
+      }
+      let bestStart = 0, bestEnd = 0, bestSpan = -1, bestLen = 0;
+      let runStart = 0, prevAng = list[0].ang;
+      for (let i = 1; i <= list.length; i += 1) {
+        const curAng = i < list.length ? list[i].ang : Infinity;
+        if (i === list.length || curAng - prevAng >= 0.024) {
+          const len = i - runStart, span = list[i - 1].ang - list[runStart].ang;
+          if (span > bestSpan || (span === bestSpan && len > bestLen)) {
+            bestSpan = span; bestLen = len; bestStart = runStart; bestEnd = i - 1;
+          }
+          runStart = i;
+        }
+        if (i < list.length) prevAng = curAng;
+      }
+      if (bestLen < 2 || (bestSpan < 0.0045 && bestLen < 6)) return null;
+      return { start: bestStart, end: bestEnd, span: Math.max(0, bestSpan), len: bestLen, items: list };
+    };
+
+    const groupBis = Array.from({ length: groupList.length }, () => []);
+    for (let bi = 0; bi < prisms.length; bi += 1) groupBis[prisms[bi].gid].push(bi);
+
+    const visible = [];
+    for (let gid = 0; gid < groupList.length; gid += 1) {
+      if (insideGroup.has(gid) || groupList[gid].startsWith("anon:")) continue;
+      const run = widest3DRun(byGroupCands[gid]);
+      if (!run) continue; // blocked in 3D from this eye point -> remove annotation.
+      let front = 0, open = 0, allF = 0, allO = 0;
+      for (const bi of groupBis[gid]) {
+        front += frontCount[bi]; open += openCount[bi];
+        allF += allCount[bi]; allO += allOpen[bi];
+      }
+      const openFraction = front ? open / front : 0;
+      const wholeOpen = allF ? allO / allF : 0; // reported only: sides may hide, the front must not
+      if (openFraction < minFrontFraction) continue; // under a third of the front-facing wall is open
+
+      // Take the run's middle ray, but only among rays open at the lowest level: an anchor that
+      // sits on the street where its neighbours do keeps the card probe from falling on a
+      // facade band that adjacent rays cannot see.
+      let lowestLvl = Infinity;
+      for (let i = run.start; i <= run.end; i += 1) lowestLvl = Math.min(lowestLvl, run.items[i].ref.lvl);
+      const midIdx = Math.floor((run.start + run.end) / 2);
+      let pickIdx = midIdx;
+      if (run.items[midIdx].ref.lvl > lowestLvl + 1e-6) {
+        let bestDist = Infinity;
+        for (let i = run.start; i <= run.end; i += 1) {
+          if (run.items[i].ref.lvl > lowestLvl + 1e-6) continue;
+          const dd = Math.abs(i - midIdx);
+          if (dd < bestDist) { bestDist = dd; pickIdx = i; }
+        }
+      }
+      const mid = run.items[pickIdx].ref;
+      const anchorPrism = prisms[mid.bi];
+      const visLat = where.lat + mid.y / scaleY;
+      const visLng = where.lng + mid.x / scaleX;
+
+      // "Directly visible" means a real slice of facade, not a sliver through a narrow gap:
+      // the unoccluded wall must be wide enough to actually carry the label at that distance
+      // (a ~95 px wide label needs about 0.085 m of facade per metre of distance).
+      const visDistance = Math.hypot(mid.x, mid.y);
+      const minVisibleWidth = Math.max(2.2, 0.085 * visDistance);
+      if (run.span * visDistance < minVisibleWidth && run.len < 14) continue;
+
+      // The label card sits just above the anchor and is as wide as the annotation itself, so
+      // that area must be clear too - otherwise the annotation would float on a foreground
+      // building that hides it. Sizes follow the real card: ~95 px wide / ~38 px tall on a
+      // 1280 px wide, 60 deg horizontal field of view, so the card covers ~0.043 m of facade
+      // width and ~0.034 m of height per metre of distance.
+      const firstRef = run.items[run.start].ref;
+      const lastRef = run.items[run.end].ref;
+      let tx = lastRef.x - firstRef.x, ty = lastRef.y - firstRef.y;
+      const tl = Math.hypot(tx, ty);
+      if (tl < 1e-6) { tx = -mid.y; ty = mid.x; } else { tx /= tl; ty /= tl; }
+      const baseZ = mid.lvl - eyeZ;
+      const cardHalfWidth = Math.max(0.9, 0.05 * visDistance);
+      const cardHeight = Math.max(1.1, 0.042 * visDistance);
+      const probes = [[mid.x, mid.y, baseZ + cardHeight]];
+      for (const side of [cardHalfWidth, -cardHalfWidth]) {
+        const px = mid.x + tx * side, py = mid.y + ty * side;
+        if (anchorPrism.rings.some(ring => pointInRingXY(px, py, ring))) probes.push([px, py, baseZ]);
+      }
+      let covered = false;
+      for (const [px, py, pz] of probes) {
+        if (isAnchorBlocked3D(px, py, pz, mid.bi, gid)) { covered = true; break; }
+      }
+      if (covered) continue; // the annotation itself would be hidden -> do not show it
+
+      const gBis = groupBis[gid];
+      const groupBlocks = gBis.map(bi => blocks[bi]);
+      let bestBlock = groupBlocks[0];
+      for (let k = 1; k < groupBlocks.length; k += 1) {
+        if ((groupBlocks[k].topHeight ?? 0) > (bestBlock.topHeight ?? 0)) bestBlock = groupBlocks[k];
+      }
+      const blockShapes = gBis.filter(bi => byBlockHits[bi].length >= 3).map(bi => {
+        const gb = blocks[bi];
+        return {
+          rings: gb.rings,
+          baseHeight: gb.baseHeight,
+          topHeight: gb.topHeight,
+          distanceMeters: Number.isFinite(gb.distanceMeters) ? gb.distanceMeters : metresBetween(where.lat, where.lng, gb.lat, gb.lng),
+          centroidDistanceMeters: Number.isFinite(gb.centroidDistanceMeters) ? gb.centroidDistanceMeters : metresBetween(where.lat, where.lng, gb.lat, gb.lng)
+        };
+      });
+      blockShapes.sort((a, b) => (b.centroidDistanceMeters || 0) - (a.centroidDistanceMeters || 0));
+      visible.push({
+        ...bestBlock,
+        baseHeight: Number.isFinite(anchorPrism.baseAbs) ? anchorPrism.baseAbs : bestBlock.baseHeight,
+        blockShapes,
+        allBlockShapes: groupBlocks.map(gb => ({ rings: gb.rings, baseHeight: gb.baseHeight, topHeight: gb.topHeight })),
+        visiblePoint: { lat: visLat, lng: visLng },
+        visibleLevel: mid.lvl,
+        visibleBearing: bearing(where.lat, where.lng, visLat, visLng),
+        visibleSpanDeg: (run.span * 180) / Math.PI,
+        visibleFraction: openFraction,
+        blockedFraction: 1 - wholeOpen,
+        eyeHeightMpd: eyeZ
+      });
+    }
+    return visible;
+  }
+
+  // Shortest distance in metres from a point to cached polygon rings.
+  function ringsDistanceMetres(rings, lat, lng) {
+    if (!Array.isArray(rings) || !rings.length) return Infinity;
+    const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+    const scaleY = 111320;
+    let best = Infinity;
+    for (const ring of rings) {
+      if (!Array.isArray(ring) || ring.length < 3) continue;
+      if (pointInRing(lat, lng, ring)) return 0;
+      for (let i = 0; i < ring.length - 1; i += 1) {
+        const [ax, ay] = [(ring[i][0] - lng) * scaleX, (ring[i][1] - lat) * scaleY];
+        const [bx, by] = [(ring[i + 1][0] - lng) * scaleX, (ring[i + 1][1] - lat) * scaleY];
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+        best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+      }
+    }
+    return best;
+  }
+
+  /* Snap a viewpoint to the nearest node of a 200 m grid. The furthest a viewpoint can be from
+   * its node is 200 / sqrt(2) = 141.4 m, and 141.4 + 100 (label radius) = 241.4 m < 300 m cache
+   * tile radius, so one cached tile always covers the whole label circle of its cell. */
+  function buildingCacheGrid(lat, lng) {
+    const where = parseCoordinates(lat, lng);
+    const stepLat = BUILDING_CACHE_GRID_METERS / 111320;
+    const stepLng = BUILDING_CACHE_GRID_METERS / (111320 * Math.cos((where.lat * Math.PI) / 180));
+    const gy = Math.round(where.lat / stepLat);
+    const gx = Math.round(where.lng / stepLng);
+    return {
+      key: `${gx}|${gy}`,
+      lat: gy * stepLat,
+      lng: gx * stepLng,
+      radiusMeters: BUILDING_CACHE_TILE_RADIUS
+    };
+  }
+
+  /* Slice a cached pool of building blocks for one exact viewpoint: filter by polygon distance
+   * to this viewpoint, recompute bearing/distance, run line-of-sight visibility from here, and
+   * keep the tallest visible block per building name. Cached blocks are never mutated. */
+  function buildingsForViewpoint(cachedBlocks, origin, radiusMeters = BUILDING_LABEL_RADIUS, maxLabels = 40) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Math.min(600, Math.max(1, Number(radiusMeters) || BUILDING_LABEL_RADIUS));
+    if (!Array.isArray(cachedBlocks)) return [];
+    const local = [];
+    for (const b of cachedBlocks) {
+      const distanceMeters = ringsDistanceMetres(b.rings, where.lat, where.lng);
+      if (distanceMeters > radius) continue;
+      local.push({
+        ...b,
+        distanceMeters,
+        centroidDistanceMeters: metresBetween(where.lat, where.lng, b.lat, b.lng),
+        bearingFromPano: bearing(where.lat, where.lng, b.lat, b.lng)
+      });
+    }
+    const visible = filterVisibleBuildings(local, { ...where, eyeHeight: origin.eyeHeight, groundHeight: origin.groundHeight }, radius);
+    const byName = new Map();
+    for (const item of visible) {
+      const key = item.nameTC || item.nameEN.toUpperCase();
+      const prev = byName.get(key);
+      if (!prev || (item.topHeight ?? 0) > (prev.topHeight ?? 0)) byName.set(key, item);
+    }
+    return [...byName.values()].sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, maxLabels);
+  }
+
+  /* GeoJSON FeatureCollection -> visible building labels within radius metres of the viewpoint. */
+  function parseBuildings(data, origin, radiusMeters = BUILDING_LABEL_RADIUS, maxLabels = 40) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const blocks = parseBuildingBlocks(data, where, radiusMeters);
+    return buildingsForViewpoint(blocks, where, radiusMeters, maxLabels);
+  }
+
+  /* ---- LandsD RoadCentreLine WFS street names ---- */
+
+  function roadCentreUrl(lat, lng, radiusMeters = BUILDING_CACHE_TILE_RADIUS, count = 1500) {
+    const where = parseCoordinates(lat, lng);
+    const radius = Math.min(600, Math.max(20, Number(radiusMeters) || BUILDING_CACHE_TILE_RADIUS));
+    const dLat = radius / 111320;
+    const dLng = radius / (111320 * Math.cos((where.lat * Math.PI) / 180));
+    const lower = `${(where.lat - dLat).toFixed(6)} ${(where.lng - dLng).toFixed(6)}`;
+    const upper = `${(where.lat + dLat).toFixed(6)} ${(where.lng + dLng).toFixed(6)}`;
+    const filter = `<Filter><Intersects><PropertyName>SHAPE</PropertyName>` +
+      `<gml:Envelope srsName='EPSG:4326'><gml:lowerCorner>${lower}</gml:lowerCorner>` +
+      `<gml:upperCorner>${upper}</gml:upperCorner></gml:Envelope></Intersects></Filter>`;
+    const query = new URLSearchParams({
+      service: "wfs", request: "GetFeature", typenames: "RoadCentreLine",
+      outputFormat: "geojson", count: String(count), srsName: "EPSG:4326", filter
+    });
+    return `${WFS_ROAD_URL}?${query}`;
+  }
+
+  function titleCaseStreetEN(name) {
+    if (!name || name !== name.toUpperCase()) return name;
+    return name.toLowerCase().replace(/(^|[\s'(-])[a-z]/g, m => m.toUpperCase()).replace(/'S(?=\s|$)/g, "'s");
+  }
+
+  function geometryLines(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return [];
+    const lines = geometry.type === "MultiLineString" ? geometry.coordinates
+      : geometry.type === "LineString" ? [geometry.coordinates] : [];
+    return lines.filter(line => Array.isArray(line) && line.length >= 2);
+  }
+
+  // Parse WFS RoadCentreLine FeatureCollection into named polyline pieces (filtered spatially
+  // by the WFS envelope; per-viewpoint distance and deduplication run in roadsForViewpoint).
+  function parseRoadLines(data) {
+    if (!data || data.type !== "FeatureCollection" || !Array.isArray(data.features)) return [];
+    const out = [];
+    for (const feature of data.features) {
+      const p = feature?.properties || {};
+      const nameTC = typeof p.CHINESESTREETNAME === "string" ? p.CHINESESTREETNAME.trim() : "";
+      const rawEN = typeof p.ENGLISHSTREETNAME === "string" ? p.ENGLISHSTREETNAME.trim() : "";
+      if (!nameTC && !rawEN) continue;
+      const lines = geometryLines(feature.geometry).map(line =>
+        line.filter(pt => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1])).map(pt => [pt[0], pt[1]])
+      ).filter(line => line.length >= 2);
+      if (!lines.length) continue;
+      out.push({
+        id: String(p.STREETCENTRELINEID ?? p.OBJECTID ?? p.GmlID ?? out.length),
+        nameTC: nameTC || rawEN,
+        nameEN: titleCaseStreetEN(rawEN || nameTC),
+        lines
+      });
+    }
+    return out;
+  }
+
+  // Nearest point on a set of polylines to (lat, lng); returns { lat, lng, distanceMeters, dirX, dirY }.
+  function nearestOnLines(lines, lat, lng) {
+    const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+    const scaleY = 111320;
+    let best = null;
+    for (const line of lines) {
+      for (let i = 0; i < line.length - 1; i += 1) {
+        const ax = (line[i][0] - lng) * scaleX, ay = (line[i][1] - lat) * scaleY;
+        const bx = (line[i + 1][0] - lng) * scaleX, by = (line[i + 1][1] - lat) * scaleY;
+        const dx = bx - ax, dy = by - ay;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 > 1e-9 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+        const d = Math.hypot(ax + t * dx, ay + t * dy);
+        if (!best || d < best.distanceMeters) {
+          const len = Math.sqrt(len2) || 1;
+          best = { lat: lat + (ay + t * dy) / scaleY, lng: lng + (ax + t * dx) / scaleX, distanceMeters: d, dirX: dx / len, dirY: dy / len };
+        }
+      }
+    }
+    return best;
+  }
+
+  function pointSegmentDist(x, y, x0, y0, x1, y1) {
+    const dx = x1 - x0, dy = y1 - y0;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 1e-9 ? Math.max(0, Math.min(1, -(x0 * dx + y0 * dy) / len2)) : 0;
+    return Math.hypot(x0 + t * dx, y0 + t * dy);
+  }
+
+  /* Simple street label slicing: keep only street names whose centreline comes within 3 m of the
+   * viewpoint, with sampled points every ~8 m along those lines (tangent dir + bearing) so the
+   * page can place one label on an in-view, unoccluded stretch at road level. The road itself is
+   * never drawn or highlighted. */
+  function roadsForViewpoint(cachedRoads, origin, radiusMeters = ROAD_LABEL_RADIUS, maxLabels = ROAD_MAX_LABELS) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Math.min(400, Math.max(10, Number(radiusMeters) || ROAD_LABEL_RADIUS));
+    if (!Array.isArray(cachedRoads)) return [];
+    const scaleX = 111320 * Math.cos((where.lat * Math.PI) / 180);
+    const scaleY = 111320;
+    const byName = new Map();
+    for (const piece of cachedRoads) {
+      const key = piece.nameTC || piece.nameEN.toUpperCase();
+      if (!byName.has(key)) byName.set(key, { nameTC: piece.nameTC, nameEN: piece.nameEN, lines: [] });
+      for (const line of piece.lines) byName.get(key).lines.push(line);
+    }
+    const out = [];
+    for (const [key, g] of byName) {
+      const samples = [];
+      let minDist = Infinity;
+      for (const line of g.lines) {
+        for (let i = 0; i < line.length - 1; i += 1) {
+          const x0 = (line[i][0] - where.lng) * scaleX, y0 = (line[i][1] - where.lat) * scaleY;
+          const x1 = (line[i + 1][0] - where.lng) * scaleX, y1 = (line[i + 1][1] - where.lat) * scaleY;
+          const segLen = Math.hypot(x1 - x0, y1 - y0);
+          if (segLen < 0.05) continue;
+          const dMinSeg = pointSegmentDist(0, 0, x0, y0, x1, y1);
+          if (dMinSeg < minDist) minDist = dMinSeg;
+          const dirX = (x1 - x0) / segLen, dirY = (y1 - y0) / segLen;
+          const steps = Math.max(1, Math.ceil(segLen / 5));
+          for (let s = 0; s < steps; s += 1) {
+            const t = s / steps;
+            const px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+            const d = Math.hypot(px, py);
+            if (d < 5 || d > radius) continue;
+            const latP = where.lat + py / scaleY, lngP = where.lng + px / scaleX;
+            samples.push({
+              lat: latP, lng: lngP,
+              distanceMeters: d,
+              bearingFromPano: bearing(where.lat, where.lng, latP, lngP),
+              dirX, dirY
+            });
+          }
+        }
+      }
+      // The eye stands on the pavement, not on the centreline (Des Voeux Rd Central measures 14 m
+      // from its own centreline), so a street qualifies by having any stretch at all inside the
+      // label ring; the panel's frame placement and occlusion tests decide what gets painted.
+      if (!samples.length) continue;
+      out.push({
+        id: key,
+        nameTC: g.nameTC,
+        nameEN: g.nameEN,
+        distanceMeters: minDist,
+        samples
+      });
+    }
+    return out.sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, maxLabels);
+  }
+
+  /* All nearby building blocks (within radius metres) as 3D occlusion volumes, so the selected
+   * building's highlight is blocked by adjoining buildings' real heights and footprints. */
+  function occludersForViewpoint(cachedBlocks, origin, radiusMeters = 160) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Number.isFinite(radiusMeters) ? radiusMeters : 160;
+    if (!Array.isArray(cachedBlocks)) return [];
+    const out = [];
+    for (const b of cachedBlocks) {
+      const distanceMeters = ringsDistanceMetres(b.rings, where.lat, where.lng);
+      if (distanceMeters > radius) continue;
+      out.push({
+        rings: b.rings,
+        baseHeight: Number.isFinite(b.baseHeight) ? b.baseHeight : null,
+        topHeight: Number.isFinite(b.topHeight) ? b.topHeight : null,
+        key: b.anonymous ? `anon:${b.id}` : (b.nameTC || String(b.nameEN || "").toUpperCase()),
+        distanceMeters
+      });
+    }
+    return out.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  }
+
+  const _occPrismCache = new WeakMap();
+  /* True when a nearby building's 3D volume (BaseHeight..TopHeight) blocks the line of sight from
+   * the eye (fromLat, fromLng, fromZ mPD) to target point (toLat, toLng, toZ mPD). Used so street
+   * labels on the blue road line never float over stretches hidden behind buildings. */
+  function occludersBlockPoint(occluders, fromLat, fromLng, fromZ, toLat, toLng, toZ, selfKey) {
+    if (!Array.isArray(occluders) || !occluders.length || !Number.isFinite(fromZ)) return false;
+    let entry = _occPrismCache.get(occluders);
+    const scaleX = 111320 * Math.cos((fromLat * Math.PI) / 180), scaleY = 111320;
+    if (!entry || entry.fromLat !== fromLat || entry.fromLng !== fromLng || entry.eyeZ !== fromZ) {
+      const prisms = [];
+      for (const o of occluders) {
+        if (!o || !Array.isArray(o.rings)) continue;
+        const base = Number.isFinite(o.baseHeight) ? o.baseHeight : fromZ - 2.5;
+        const top = Number.isFinite(o.topHeight) ? Math.max(o.topHeight, base + 1.5) : base + 12;
+        const rings = o.rings.map(r => r.map(([lng, lat]) => [(lng - fromLng) * scaleX, (lat - fromLat) * scaleY]));
+        // Same rule as the building annotations: a coarse footprint the eye stands inside is a
+        // generalisation artefact and must not shadow every street name in the view.
+        if (rings.some(ring => pointInRingXY(0, 0, ring))) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const ring of rings) {
+          for (const pt of ring) {
+            if (pt[0] < minX) minX = pt[0]; if (pt[0] > maxX) maxX = pt[0];
+            if (pt[1] < minY) minY = pt[1]; if (pt[1] > maxY) maxY = pt[1];
+          }
+        }
+        const v0 = o.rings[0]?.[0];
+        prisms.push({ rings, zb: base - fromZ, zt: top - fromZ, minX, maxX, minY, maxY,
+          key: o.key || "", sig: v0 ? `${v0[0].toFixed(6)},${v0[1].toFixed(6)}` : "" });
+      }
+      entry = { fromLat, fromLng, eyeZ: fromZ, prisms };
+      _occPrismCache.set(occluders, entry);
+    }
+    const x = (toLng - fromLng) * scaleX, y = (toLat - fromLat) * scaleY, z1 = toZ - fromZ;
+    for (const p of entry.prisms) {
+      // LandsD splits one building into several wings; none of them may hide its own card.
+      if (selfKey && p.key === selfKey) continue;
+      if (segmentCrossesPrism(p, x, y, z1, 0.0008, 0.99)) return true;
+    }
+    return false;
+  }
+
   const core = {
-    SEARCH_URL, BY_ID_URL, TILE_URL, THUMB_URL, errors,
+    SEARCH_URL, BY_ID_URL, TILE_URL, THUMB_URL, WFS_BUILDING_URL, WFS_ROAD_URL, errors,
+    BASEMAP_HOSTS, BASEMAP_PATH, LABEL_PATH, LABEL_LANGUAGES,
+    BASEMAP_TILE_SIZE, BASEMAP_MIN_ZOOM, BASEMAP_MAX_ZOOM, BASEMAP_ATTRIBUTION,
+    BUILDING_LABEL_RADIUS, BUILDING_CACHE_TILE_RADIUS, BUILDING_CACHE_GRID_METERS,
+    ROAD_LABEL_RADIUS, ROAD_MAX_LABELS, roadCentreUrl, parseRoadLines, roadsForViewpoint,
     Enum, toProtobufUrl, searchBody, byIdUrl, stripGuard,
     parseCoordinates, parseRadius, validatePanoId, normalizeHeading,
     parsePanoMessage, parseSearchResponse, parsePhotometaResponse,
     tilePlan, tileUrl, thumbnailUrl,
     compassAtColumn, columnForCompass, bearing, metresBetween, angleDifference,
-    neighbourForHeading, fileName
+    metresPerDegree, offsetByMetres, preciseMetres,
+    neighbourForHeading, fileName,
+    labelLanguage, basemapTileUrl, mercatorTile, mercatorMetresPerPixel,
+    basemapPlan, compassPoint, fovDegrees, metadataDocument,
+    buildingUrl, geometryCentroid, geometryDistanceMetres,
+    parseBuildingBlocks, filterVisibleBuildings, parseBuildings,
+    ringsDistanceMetres, buildingCacheGrid, buildingsForViewpoint, occludersForViewpoint,
+    occludersBlockPoint
   };
 
   root.SVCore = core;
@@ -355,19 +1410,27 @@
 
   const PEGMAN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6a2 2 0 1 1 0 4 2 2 0 0 1 0-4Zm5.2 7.2-2.6-1.6a1 1 0 0 0-1.1.1l-1.5 1.2-2.4-.8a1 1 0 0 0-1 .2L6 11a1 1 0 0 0 .1 1.6l2.2 1.3v5.3a1 1 0 0 0 2 0v-4.1l1.9.9v3.2a1 1 0 0 0 2 0v-4.4a1 1 0 0 0-.5-.9l-1.8-1.1 1.2-1 2 1.2a1 1 0 1 0 1.1-1.6Z"/></svg>';
   const STROKE = 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
-  // Step out is the full-screen EXIT glyph (four arrows closing inward): leaving the immersive
-  // eye-point view back to the map. Deliberately not the outward "expand" corners, which read as
-  // enter-fullscreen and blur into the clear X at icon size.
-  const STEP_OUT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>';
+  // Exit the eye-point view back to the map: a door with an outward arrow, distinct from
+  // clear's X so the two never read as the same action at icon size.
+  const STEP_OUT = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M11 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6M14 8l4 4-4 4M9 12h9"/></svg>`;
   const DOWNLOAD = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M12 3v11m0 0-4.5-4.5M12 14l4.5-4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
-  const CLEAR = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
   const CALENDAR = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Zm0 4h16M8 2.5V6m8-3.5V6"/></svg>`;
+  const MAP_ICON = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Zm6-3v15m6-12v15"/></svg>`;
+  const BUILDING_ICON = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M4 21V6l8-3 8 3v15M9 21v-5h6v5M8 9h1m6 0h1M8 13h1m6 0h1"/></svg>`;
+  const FULL_ICON = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5m11-5v5h-5M12 8v8m0 0-3-3m3 3 3-3"/></svg>`;
+  const INFO_ICON = `<svg viewBox="0 0 24 24" ${STROKE} aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 8v5m0-8.5h.01"/></svg>`;
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const MAP_SIZE = 180;
 
   const state = {
     ready: false, pick: false, pano: null, bytes: null,
-    compass: 0, pitch: 0, alpha: 0.8,
-    inScene: false, inside: false, open: false, note: "", pending: false, saving: false, error: null
+    compass: 0, pitch: 0, alpha: 1,
+    horizontalFov: 60, verticalFov: 36, zoomFactor: 1,
+    mapEnabled: true, mapZoom: 17, mapLang: "en", map: null,
+    annotations: true, buildings: [], occluders: [], roads: [], selectedBuildingId: null,
+    eyeHeight: null, groundHeight: null,
+    inScene: false, inside: false, open: false, menuOpen: false, note: "", pending: false, saving: false,
+    fullSaving: false, metaSaving: false, progress: null, error: null, walk: null
   };
 
   /* ---- fixed skeleton: nothing below is ever replaced, so a control cannot move ---- */
@@ -394,11 +1457,32 @@
   dateChip.innerHTML = CALENDAR;
   const dateText = document.createElement("span");
   dateChip.append(dateText);
-  const poseChip = document.createElement("span");
-  poseChip.className = "svk-chip";
   const linkChip = document.createElement("span");
   linkChip.className = "svk-chip";
-  meta.append(dateChip, poseChip, linkChip);
+  // The minimap toggle lives here as a quiet chip, not in the main action row; the heading it
+  // shows is already on the minimap, so no separate pose chip is needed.
+  const mapChip = document.createElement("button");
+  mapChip.type = "button";
+  mapChip.className = "svk-chip svk-map-chip";
+  mapChip.title = "Show or hide the LandsD minimap";
+  mapChip.setAttribute("aria-label", mapChip.title);
+  mapChip.innerHTML = MAP_ICON;
+  mapChip.addEventListener("click", () => { state.mapEnabled = !state.mapEnabled; sync(); });
+  const annChip = document.createElement("button");
+  annChip.type = "button";
+  annChip.className = "svk-chip svk-map-chip";
+  annChip.title = `Show or hide building name annotations (within ${core.BUILDING_LABEL_RADIUS} m)`;
+  annChip.setAttribute("aria-label", annChip.title);
+  annChip.innerHTML = BUILDING_ICON;
+  annChip.addEventListener("click", () => {
+    state.annotations = !state.annotations;
+    if (!state.annotations) selectBuilding(null);
+    sendBuildings();
+    sendRoads();
+    if (state.map) drawMap();
+    sync();
+  });
+  meta.append(dateChip, linkChip, mapChip, annChip);
 
   const line = document.createElement("div");
   line.className = "svk-line";
@@ -426,8 +1510,132 @@
   const alphaText = document.createElement("span");
   alphaWrap.append(document.createTextNode("photo opacity "), alphaInput, alphaText);
 
-  pop.append(meta, line, hist, actions, alphaWrap);
-  root.append(icon, tip, pop);
+  const saveMenu = document.createElement("div");
+  saveMenu.className = "svk-save-menu";
+  saveMenu.hidden = true;
+
+  const progress = document.createElement("div");
+  progress.className = "svk-progress";
+  progress.hidden = true;
+  const progressText = document.createElement("div");
+  progressText.className = "svk-progress-text";
+  const progressTrack = document.createElement("div");
+  progressTrack.className = "svk-progress-track";
+  const progressFill = document.createElement("div");
+  progressFill.className = "svk-progress-fill";
+  progressTrack.append(progressFill);
+  progress.append(progressText, progressTrack);
+
+  pop.append(meta, line, hist, saveMenu, actions, progress, alphaWrap);
+
+  // Fixed left-side minimap with LandsD basemap + labels and a live view-cone fan.
+  const mapCard = document.createElement("div");
+  mapCard.id = "svk-map-card";
+  mapCard.hidden = true;
+
+  const mapHead = document.createElement("div");
+  mapHead.className = "svk-map-head";
+  const mapHeading = document.createElement("span");
+  mapHeading.className = "svk-map-heading";
+  const mapFov = document.createElement("span");
+  mapFov.className = "svk-map-fov";
+  const mapLang = document.createElement("div");
+  mapLang.className = "svk-map-lang";
+  for (const [code, label] of [["en", "EN"], ["tc", "繁"], ["sc", "简"]]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.lang = code;
+    b.textContent = label;
+    b.title = `Map labels: ${code === "en" ? "English" : code === "tc" ? "Traditional Chinese" : "Simplified Chinese"}`;
+    b.addEventListener("click", () => {
+      state.mapLang = code;
+      requestMap();
+      drawMap();
+      sync();
+    });
+    mapLang.append(b);
+  }
+  mapHead.append(mapHeading, mapFov, mapLang);
+
+  const mapCanvas = document.createElement("canvas");
+  mapCanvas.id = "svk-map-canvas";
+  mapCanvas.width = MAP_SIZE;
+  mapCanvas.height = MAP_SIZE;
+  mapCanvas.setAttribute("aria-label", "Street View location and viewing direction on the LandsD basemap");
+  mapCanvas.addEventListener("click", event => {
+    const rect = mapCanvas.getBoundingClientRect();
+    const x = ((event.clientX - rect.left) / rect.width) * MAP_SIZE;
+    const y = ((event.clientY - rect.top) / rect.height) * MAP_SIZE;
+    const map = state.map;
+    // The pano index comes first: its dots are small and sit on top of everything else.
+    const shot = panoIndexHit(x, y);
+    if (shot) {
+      selectBuilding(null);
+      jumpToIndexPano(shot);
+      return;
+    }
+    let hit = null;
+    if (map) {
+      for (const b of buildingsInFan()) {
+        const at = core.mercatorTile(b.lat, b.lng, map.zoom);
+        const bx = at.fx * core.BASEMAP_TILE_SIZE - map.cx + MAP_SIZE / 2;
+        const by = at.fy * core.BASEMAP_TILE_SIZE - map.cy + MAP_SIZE / 2;
+        if (Math.hypot(bx - x, by - y) <= 7) { hit = b; break; }
+      }
+    }
+    selectBuilding(hit ? hit.id : null);
+  });
+
+  const mapFoot = document.createElement("div");
+  mapFoot.className = "svk-map-foot";
+  const mapZoomOut = document.createElement("button");
+  mapZoomOut.type = "button";
+  mapZoomOut.textContent = "−";
+  mapZoomOut.title = "Zoom the minimap out";
+  mapZoomOut.setAttribute("aria-label", "Zoom the minimap out");
+  const mapZoomIn = document.createElement("button");
+  mapZoomIn.type = "button";
+  mapZoomIn.textContent = "+";
+  mapZoomIn.title = "Zoom the minimap in";
+  mapZoomIn.setAttribute("aria-label", "Zoom the minimap in");
+  const mapZoomText = document.createElement("span");
+  mapZoomText.className = "svk-map-zoom";
+  const mapAttribution = document.createElement("span");
+  mapAttribution.className = "svk-map-attr";
+  mapAttribution.textContent = core.BASEMAP_ATTRIBUTION;
+  mapZoomOut.addEventListener("click", () => { state.mapZoom = Math.max(10, state.mapZoom - 1); requestMap(); drawMap(); sync(); });
+  mapZoomIn.addEventListener("click", () => { state.mapZoom = Math.min(20, state.mapZoom + 1); requestMap(); drawMap(); sync(); });
+  mapFoot.append(mapZoomOut, mapZoomText, mapZoomIn, mapAttribution);
+
+  mapCard.append(mapHead, mapCanvas, mapFoot);
+
+  // Point-to-go feedback: where the aimed point sits, and the same four directions as buttons.
+  // An arrow jumps to the next panorama that way; only when imagery has nothing there does it move
+  // the aimed point, which is what the keys are for. The buttons exist so the control is visible.
+  const walkRow = document.createElement("div");
+  walkRow.className = "svk-walk-row";
+  walkRow.hidden = true;
+  const walkText = document.createElement("span");
+  walkText.className = "svk-walk-text";
+  walkRow.append(walkText);
+  for (const [glyph, move, words] of [
+    ["↑", { forward: 1 }, "forward: next panorama that way, or move the aimed point 5 m (Shift: 1 m)"],
+    ["↓", { forward: -1 }, "back: next panorama that way, or move the aimed point 5 m (Shift: 1 m)"],
+    ["←", { right: -1 }, "left: next panorama that way, or move the aimed point 5 m (Shift: 1 m)"],
+    ["→", { right: 1 }, "right: next panorama that way, or move the aimed point 5 m (Shift: 1 m)"]
+  ]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "svk-walk-btn";
+    b.textContent = glyph;
+    b.title = `Move the point ${words} and search again (Shift = 1 m)`;
+    b.setAttribute("aria-label", b.title);
+    b.addEventListener("click", event => toPage("walk-step", { ...move, metres: event.shiftKey ? 1 : 5 }));
+    walkRow.append(b);
+  }
+  mapCard.append(walkRow);
+
+  root.append(icon, tip, pop, mapCard);
   document.body.appendChild(root);
 
   // The site listens for clicks at page level and would open its feature popup under our buttons.
@@ -435,6 +1643,7 @@
     root.addEventListener(kind, event => event.stopPropagation());
   }
 
+  // Icon-only actions; Exit is deliberately the rightmost (primary) button.
   const mk = (label, glyph, onclick) => {
     const b = document.createElement("button");
     b.type = "button";
@@ -444,8 +1653,6 @@
     const ic = document.createElement("span");
     ic.className = "svk-ic";
     ic.innerHTML = glyph;
-    // The label stays in the DOM (visually hidden) so the button is named for assistive tech
-    // and for tests that find controls by their text.
     const sr = document.createElement("span");
     sr.className = "svk-sr";
     sr.textContent = label;
@@ -455,10 +1662,34 @@
     return b;
   };
 
-  const act360 = mk("360 view", PEGMAN, () => (state.inside ? leave() : enter()));
-  const actFile = mk("save photo", DOWNLOAD, () => download());
-  const actClear = mk("clear", CLEAR, () => { toPage("view-remove", {}); state.inScene = false; state.inside = false; close(); });
-  actClear.title = "Clear — remove the panorama from the map";
+  const actDownload = mk("download", DOWNLOAD, () => {
+    state.menuOpen = !state.menuOpen;
+    sync();
+  });
+  actDownload.title = "Download rendered view, full-resolution panorama or metadata";
+  const actExit = mk("exit", STEP_OUT, () => clearPano());
+  actExit.title = "Exit the 360 view and clear the panorama";
+
+  const mkSaveItem = (label, glyph, onclick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.label = label;
+    b.title = label;
+    const ic = document.createElement("span");
+    ic.className = "svk-save-ic";
+    ic.innerHTML = glyph;
+    const text = document.createElement("span");
+    text.className = "svk-save-title";
+    text.textContent = label;
+    b.append(ic, text);
+    b.addEventListener("click", () => { state.menuOpen = false; sync(); onclick(); });
+    saveMenu.append(b);
+    return b;
+  };
+
+  const saveView = mkSaveItem("view", DOWNLOAD, () => download());
+  const saveFull = mkSaveItem("full pano", FULL_ICON, () => downloadFull());
+  const saveInfo = mkSaveItem("info", INFO_ICON, () => downloadMetadata());
 
   /* ---- plumbing ---- */
 
@@ -487,8 +1718,17 @@
     const month = Number.isFinite(date?.month) && date.month >= 1 && date.month <= 12 ? MONTHS[date.month - 1] : null;
     dateText.textContent = date ? (month ? `${month} ${date.year}` : `${date.year}`) : "date unknown";
     dateChip.title = date ? `Imagery captured ${dateText.textContent}` : "Capture date not reported by Google";
-    poseChip.textContent = state.pano ? `pose ${state.pano.poseHeading.toFixed(0)}°` : "";
-    linkChip.textContent = state.pano ? `${state.pano.neighbours.length} linked` : "";
+    // Only a handful of those are Google's own street links; the rest are the index of
+    // captures around here, which the minimap now draws.
+    const linkedCount = (state.pano?.neighbours || []).filter(n => Number.isFinite(n.linkBearing)).length;
+    linkChip.textContent = state.pano ? `${linkedCount} linked` : "";
+    linkChip.title = state.pano
+      ? `${linkedCount} street link${linkedCount === 1 ? "" : "s"}; the minimap shows the ${panoIndexEntries().length} panoramas Google has shot around here`
+      : "";
+    mapChip.hidden = !state.pano;
+    mapChip.setAttribute("aria-pressed", state.mapEnabled ? "true" : "false");
+    annChip.hidden = !state.pano;
+    annChip.setAttribute("aria-pressed", state.annotations ? "true" : "false");
     meta.hidden = !state.pano;
     const entries = historyEntries();
     hist.hidden = !state.pano || !entries.length;
@@ -521,25 +1761,571 @@
     line.textContent = state.error
       ? state.error
       : state.pano
-        ? (state.pano.address.join(" · ") || state.pano.panoId)
+        ? (state.pano.address.join(" · ") || "Street View panorama")
         : "No panorama yet.";
-    const viewLabel = state.inside ? "step out" : "360 view";
-    const viewHint = state.inside
-      ? "Step out to the map — keeps the panorama so you can return"
-      : "Enter the 360 view at the panorama's eye point";
-    act360.querySelector(".svk-ic").innerHTML = state.inside ? STEP_OUT : PEGMAN;
-    act360.querySelector(".svk-sr").textContent = viewLabel;
-    act360.title = viewHint;
-    act360.setAttribute("aria-label", viewHint);
-    // Nothing that acts on the view is offered until the pano is really in the scene.
-    act360.disabled = !state.inScene || state.pending;
+    actExit.hidden = !state.inside;
+    actExit.disabled = state.pending;
     alphaInput.disabled = !state.inScene || state.pending;
-    actFile.hidden = !state.pano;
-    actFile.disabled = !state.inScene || state.pending;
-    actClear.hidden = !state.inScene;
+    const busySave = state.saving || state.fullSaving || state.metaSaving;
+    actDownload.hidden = !state.pano;
+    actDownload.disabled = !state.inScene || state.pending || busySave;
+    actDownload.setAttribute("aria-expanded", state.menuOpen ? "true" : "false");
+    saveMenu.hidden = !state.pano || !state.menuOpen || state.pending || busySave;
+    saveView.disabled = !state.inScene || state.pending || busySave;
+    saveFull.disabled = !state.pano || state.pending || busySave;
+    saveInfo.disabled = !state.pano || state.pending || busySave;
     alphaInput.value = String(Math.round(state.alpha * 100));
     alphaText.textContent = ` ${Math.round(state.alpha * 100)}%`;
+
+    // Heading and orientation on the left minimap header.
+    const point = core.compassPoint(state.compass);
+    mapHeading.textContent = `${point} ${Math.round(state.compass)}°`;
+    mapFov.textContent = `fov ${Math.round(state.horizontalFov)}° · ${state.zoomFactor.toFixed(1)}×`;
+    mapZoomText.textContent = `z${state.mapZoom}`;
+    for (const b of mapLang.querySelectorAll("button")) {
+      b.setAttribute("aria-pressed", b.dataset.lang === state.mapLang ? "true" : "false");
+    }
+    const showMap = state.inside && state.pano && state.mapEnabled;
+    mapCard.hidden = !showMap;
+    if (showMap) requestMap();
+    // The walk row speaks only while an aimed point exists, and says where it is: the arrows jump
+    // to a panorama that way when Google has one, and move this point when it does not.
+    const walkWords = state.walk ? `target ${state.walk.offsetMeters} m ${state.walk.compassPoint}` : "";
+    walkRow.hidden = !showMap || !walkWords;
+    walkRow.title = "Arrows jump to the next panorama in that direction; with no imagery there they move the aimed point 5 m (Shift: 1 m) and search again";
+    walkText.textContent = walkWords;
+    if (state.progress) {
+      progress.hidden = false;
+      progressText.textContent = state.progress.text;
+      progressFill.style.width = `${Math.round(state.progress.ratio * 100)}%`;
+    } else {
+      progress.hidden = true;
+    }
   }
+
+  /* ---- LandsD building annotations within 20 m ---- */
+
+  let buildingReq = 0;
+  // The fan's angular wedge on the minimap defines the annotation region: heading +/- the
+  // live horizontal FOV / 2, so buildings labelled are exactly those inside the fan.
+  function buildingsInFan() {
+    if (!state.annotations || !state.pano) return [];
+    const halfFov = Math.min(170, Math.max(4, state.horizontalFov / 2));
+    return state.buildings.filter(b =>
+      Number.isFinite(b.bearingFromPano) &&
+      core.angleDifference(b.bearingFromPano, state.compass) <= halfFov
+    );
+  }
+
+  function sendBuildings() {
+    toPage("view-buildings", {
+      buildings: state.annotations ? state.buildings : [],
+      occluders: state.annotations ? state.occluders : [],
+      enabled: state.annotations,
+      selectedId: state.selectedBuildingId
+    });
+  }
+
+  function selectBuilding(id) {
+    state.selectedBuildingId = id || null;
+    toPage("view-select-building", { id: state.selectedBuildingId });
+    if (state.map) drawMap();
+  }
+
+  function sendRoads() {
+    toPage("view-roads", {
+      roads: state.annotations ? state.roads : [],
+      enabled: state.annotations
+    });
+  }
+
+  const roadPanelCache = new Map();
+  const ROAD_PANEL_CACHE_MAX = 60;
+  let roadReq = 0;
+
+  async function loadRoads() {
+    const pano = state.pano;
+    if (!pano) return;
+    const seq = ++roadReq;
+    const key = `${pano.lat.toFixed(6)}|${pano.lng.toFixed(6)}`;
+    if (roadPanelCache.has(key)) {
+      const cached = roadPanelCache.get(key);
+      roadPanelCache.delete(key);
+      roadPanelCache.set(key, cached);
+      state.roads = cached;
+      sendRoads();
+      return;
+    }
+    const result = await ask({ action: "roads", lat: pano.lat, lng: pano.lng });
+    if (seq !== roadReq || state.pano?.panoId !== pano.panoId) return;
+    if (result.ok) {
+      state.roads = result.roads || [];
+      roadPanelCache.set(key, state.roads);
+      while (roadPanelCache.size > ROAD_PANEL_CACHE_MAX) {
+        roadPanelCache.delete(roadPanelCache.keys().next().value);
+      }
+    }
+    sendRoads();
+  }
+
+  const buildingPanelCache = new Map();
+  const BUILDING_PANEL_CACHE_MAX = 60;
+
+  async function loadBuildings() {
+    const pano = state.pano;
+    if (!pano) return;
+    const seq = ++buildingReq;
+    const eyeH = Number.isFinite(state.eyeHeight) ? state.eyeHeight
+      : (Number.isFinite(state.groundHeight) ? state.groundHeight + 2.5 : undefined);
+    const eyeBucket = Number.isFinite(eyeH) ? (Math.round(eyeH * 2) / 2).toFixed(1) : "est";
+    const key = `${pano.lat.toFixed(6)}|${pano.lng.toFixed(6)}|${eyeBucket}`;
+    // Revisiting a recently loaded panorama: apply immediately with zero worker/WFS round-trip.
+    if (buildingPanelCache.has(key)) {
+      const cached = buildingPanelCache.get(key);
+      buildingPanelCache.delete(key);
+      buildingPanelCache.set(key, cached);
+      state.buildings = cached.buildings;
+      state.occluders = cached.occluders || [];
+      sendBuildings();
+      drawMap();
+      return;
+    }
+    // Keep previous labels on screen while fetching so annotations never flash empty.
+    const result = await ask({
+      action: "buildings", lat: pano.lat, lng: pano.lng,
+      eyeHeight: Number.isFinite(state.eyeHeight) ? state.eyeHeight : undefined,
+      groundHeight: Number.isFinite(state.groundHeight) ? state.groundHeight : undefined
+    });
+    if (seq !== buildingReq || state.pano?.panoId !== pano.panoId) return;
+    if (result.ok) {
+      state.buildings = result.buildings || [];
+      state.occluders = result.occluders || [];
+      buildingPanelCache.set(key, { buildings: state.buildings, occluders: state.occluders });
+      while (buildingPanelCache.size > BUILDING_PANEL_CACHE_MAX) {
+        buildingPanelCache.delete(buildingPanelCache.keys().next().value);
+      }
+    }
+    sendBuildings();
+    drawMap();
+  }
+
+  /* ---- LandsD minimap + heading tape ---- */
+
+  let mapSeq = 0;
+  let mapInFlightKey = "";
+  const imageCache = new Map();
+
+  function loadImage(dataUrl) {
+    if (!imageCache.has(dataUrl)) {
+      imageCache.set(dataUrl, new Promise(resolve => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = dataUrl;
+      }));
+      if (imageCache.size > 300) imageCache.delete(imageCache.keys().next().value);
+    }
+    return imageCache.get(dataUrl);
+  }
+
+  async function requestMap() {
+    if (!state.pano || !state.mapEnabled || !state.inside) return;
+    const key = `${state.pano.lat.toFixed(6)}|${state.pano.lng.toFixed(6)}|${state.mapZoom}|${state.mapLang}`;
+    if (state.map?.key === key || mapInFlightKey === key) return;
+    const seq = ++mapSeq;
+    mapInFlightKey = key;
+    try {
+      const result = await ask({
+        action: "basemap-tiles",
+        lat: state.pano.lat,
+        lng: state.pano.lng,
+        zoom: state.mapZoom,
+        width: MAP_SIZE,
+        height: MAP_SIZE,
+        lang: state.mapLang,
+        includeLabels: true
+      });
+      if (seq !== mapSeq || !result.ok) return;
+      state.map = { ...result, key };
+      drawMap();
+    } finally {
+      if (seq === mapSeq) mapInFlightKey = "";
+    }
+  }
+
+  function canvasContext(canvas) {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const key = `${canvas.id}|${dpr}`;
+    if (canvas.dataset.dprKey !== key) {
+      canvas.dataset.dprKey = key;
+      canvas.width = Math.round(MAP_SIZE * dpr);
+      canvas.height = Math.round(MAP_SIZE * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w: MAP_SIZE, h: MAP_SIZE };
+  }
+
+  // Bake the static basemap + label tiles into one offscreen canvas per map result, so heading
+  // changes only blit a single cached bitmap instead of re-decoding/re-drawing every map tile.
+  let basemapLayerCanvas = null;
+  let basemapLayerFor = null;
+  let basemapLayerLoadingFor = null;
+
+  async function ensureBasemapLayer() {
+    const map = state.map;
+    if (!map || basemapLayerFor === map || basemapLayerLoadingFor === map) return;
+    basemapLayerLoadingFor = map;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const loaded = await Promise.all(map.tiles.map(async tile => ({ tile, img: await loadImage(tile.data) })));
+    basemapLayerLoadingFor = null;
+    if (state.map !== map) return;
+    if (!basemapLayerCanvas) basemapLayerCanvas = document.createElement("canvas");
+    basemapLayerCanvas.width = Math.round(MAP_SIZE * dpr);
+    basemapLayerCanvas.height = Math.round(MAP_SIZE * dpr);
+    const bctx = basemapLayerCanvas.getContext("2d");
+    bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    bctx.fillStyle = "#edf2f5";
+    bctx.fillRect(0, 0, MAP_SIZE, MAP_SIZE);
+    const T = core.BASEMAP_TILE_SIZE;
+    const w = MAP_SIZE, h = MAP_SIZE;
+    const tx = tile => tile.x * T - map.cx + w / 2;
+    const ty = tile => tile.y * T - map.cy + h / 2;
+    for (const layer of ["basemap", "label"]) {
+      for (const { tile, img } of loaded) {
+        if (tile.layer === layer && img) bctx.drawImage(img, tx(tile), ty(tile), T, T);
+      }
+    }
+    basemapLayerFor = map;
+    drawMap();
+  }
+
+  // Coalesce rapid pose updates into at most one minimap repaint per animation frame.
+  let mapDrawScheduled = false;
+  function drawMap() {
+    if (mapDrawScheduled) return;
+    mapDrawScheduled = true;
+    requestAnimationFrame(() => {
+      mapDrawScheduled = false;
+      paintMapNow();
+    });
+  }
+
+  /* Google's index of pano captures for this area: every panorama its metadata lists, with the
+   * street-linked ones highlighted. Clicking a dot jumps straight to that panorama, so the
+   * minimap doubles as a picker over everything Google shot nearby. */
+  const PANO_INDEX_MAX_METERS = 200;
+
+  function panoIndexEntries() {
+    const pano = state.pano;
+    if (!pano || !Array.isArray(pano.neighbours)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const n of pano.neighbours) {
+      if (!n || !n.panoId || !Number.isFinite(n.lat) || !Number.isFinite(n.lng)) continue;
+      if (!Number.isFinite(n.distanceMeters) || n.distanceMeters > PANO_INDEX_MAX_METERS) continue;
+      if (seen.has(n.panoId)) continue;
+      seen.add(n.panoId);
+      out.push(n);
+    }
+    return out;
+  }
+
+  function panoIndexPixel(entry) {
+    const map = state.map;
+    if (!map) return null;
+    const at = core.mercatorTile(entry.lat, entry.lng, map.zoom);
+    return [at.fx * core.BASEMAP_TILE_SIZE - map.cx + MAP_SIZE / 2, at.fy * core.BASEMAP_TILE_SIZE - map.cy + MAP_SIZE / 2];
+  }
+
+  function panoIndexHit(x, y) {
+    let best = null;
+    let bestDistance = 9;
+    for (const entry of panoIndexEntries()) {
+      const px = panoIndexPixel(entry);
+      if (!px) continue;
+      const distance = Math.hypot(px[0] - x, px[1] - y);
+      if (distance < bestDistance) { bestDistance = distance; best = entry; }
+    }
+    return best;
+  }
+
+  async function jumpToIndexPano(entry) {
+    if (state.pending || state.saving) return;
+    state.open = true;
+    busy("Loading that panorama…");
+    try {
+      const result = await ask({ action: "resolve", panoId: entry.panoId });
+      if (!result.ok) return fail(result.error);
+      await adopt(result.pano, state.compass);
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function paintMapNow() {
+    const { ctx, w, h } = canvasContext(mapCanvas);
+    ctx.clearRect(0, 0, w, h);
+    const map = state.map;
+    if (!map) {
+      ctx.fillStyle = "#edf2f5";
+      ctx.fillRect(0, 0, w, h);
+      return;
+    }
+    if (basemapLayerFor === map && basemapLayerCanvas) {
+      ctx.drawImage(basemapLayerCanvas, 0, 0, w, h);
+    } else {
+      ctx.fillStyle = "#edf2f5";
+      ctx.fillRect(0, 0, w, h);
+      ensureBasemapLayer();
+      return;
+    }
+
+    const T = core.BASEMAP_TILE_SIZE;
+
+    // Google's index of pano captures around this viewpoint: a dot for every panorama Google
+    // lists for the area, the street-linked ones a little larger and fully opaque.
+    for (const entry of panoIndexEntries()) {
+      const px = panoIndexPixel(entry);
+      if (!px) continue;
+      const [x, y] = px;
+      if (x < 3 || y < 3 || x > MAP_SIZE - 3 || y > MAP_SIZE - 3) continue;
+      const linked = Number.isFinite(entry.linkBearing);
+      ctx.beginPath();
+      ctx.arc(x, y, linked ? 3.6 : 2.3, 0, Math.PI * 2);
+      ctx.fillStyle = linked ? "#1a73e8" : "rgba(26, 115, 232, 0.5)";
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.stroke();
+    }
+
+    // View cone: centred on the panorama, pointing at the live camera heading,
+    // opening by the live horizontal FOV (which narrows as the 360 view zooms in).
+    const cx = w / 2, cy = h / 2;
+    const half = Math.min(170, Math.max(4, state.horizontalFov / 2));
+    const radius = Math.min(w, h) * 0.44;
+    const start = ((state.compass - half - 90) * Math.PI) / 180;
+    const end = ((state.compass + half - 90) * Math.PI) / 180;
+    const gradient = ctx.createRadialGradient(cx, cy, 2, cx, cy, radius);
+    gradient.addColorStop(0, "rgba(0, 112, 192, 0.42)");
+    gradient.addColorStop(1, "rgba(0, 112, 192, 0.08)");
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, radius, start, end);
+    ctx.closePath();
+    ctx.fillStyle = gradient;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "rgba(0, 112, 192, 0.85)";
+    ctx.stroke();
+
+    // Heading centre line.
+    const headingRad = ((state.compass - 90) * Math.PI) / 180;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(headingRad) * radius, cy + Math.sin(headingRad) * radius);
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = "rgba(16, 69, 79, 0.75)";
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // The panorama you are standing in, at the centre of the minimap.
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.4, 0, Math.PI * 2);
+    ctx.fillStyle = "#1a73e8";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#fff";
+    ctx.stroke();
+
+    // The point you aimed at but Google has no imagery for: a ring on the line from the eye, so the
+    // walk offset is readable as a distance and a bearing rather than a guess.
+    if (state.walk && state.pano) {
+      const at = panoIndexPixel(state.walk);
+      if (at) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(at[0], at[1]);
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = "rgba(230, 126, 34, 0.95)";
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(at[0], at[1], 4.6, 0, Math.PI * 2);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "#e67e22";
+        ctx.stroke();
+      }
+    }
+
+    // Centroids of surrounding buildings (LandsD WFS) as amber diamonds, only inside the
+    // minimap's fan (heading +/- horizontal FOV / 2, within the fan's radius at this zoom).
+    if (state.annotations) {
+      for (const b of buildingsInFan()) {
+        const at = core.mercatorTile(b.lat, b.lng, map.zoom);
+        const x = at.fx * T - map.cx + w / 2;
+        const y = at.fy * T - map.cy + h / 2;
+        if (x < 4 || y < 4 || x > w - 4 || y > h - 4) continue;
+        ctx.beginPath();
+        ctx.moveTo(x, y - 3.5);
+        ctx.lineTo(x + 3.5, y);
+        ctx.lineTo(x, y + 3.5);
+        ctx.lineTo(x - 3.5, y);
+        ctx.closePath();
+        ctx.fillStyle = "#b26a00";
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "#fff";
+        ctx.stroke();
+      }
+    }
+
+    // Selected building: highlight its footprint polygon (fill + outline), no bounding box.
+    const selected = state.selectedBuildingId && state.buildings.find(b => b.id === state.selectedBuildingId);
+    if (selected && Array.isArray(selected.rings) && selected.rings.length) {
+      const toPixel = ([lng, lat]) => {
+        const at = core.mercatorTile(lat, lng, map.zoom);
+        return [at.fx * T - map.cx + w / 2, at.fy * T - map.cy + h / 2];
+      };
+      for (const ring of selected.rings) {
+        if (ring.length < 3) continue;
+        ctx.beginPath();
+        for (let i = 0; i < ring.length; i += 1) {
+          const [px, py] = toPixel(ring[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(217, 48, 37, 0.28)";
+        ctx.fill();
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.stroke();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "#d93025";
+        ctx.stroke();
+      }
+    }
+
+    // Pano eye point.
+    ctx.beginPath();
+    ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#fff";
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = "#0070c0";
+    ctx.stroke();
+
+    // North arrow.
+    const nx = w - 18, ny = 20;
+    ctx.beginPath();
+    ctx.moveTo(nx, ny - 9);
+    ctx.lineTo(nx - 4.5, ny + 4);
+    ctx.lineTo(nx, ny + 1.5);
+    ctx.lineTo(nx + 4.5, ny + 4);
+    ctx.closePath();
+    ctx.fillStyle = "#10454f";
+    ctx.fill();
+    ctx.font = "bold 9px 'Segoe UI', Arial, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("N", nx, ny + 14);
+
+    // Scale bar from the true Web Mercator ground resolution at this latitude.
+    const raw = 55 * map.metresPerPixel;
+    const mag = 10 ** Math.floor(Math.log10(Math.max(raw, 0.01)));
+    const nice = [1, 2, 5, 10].find(v => v * mag >= raw) || 10;
+    const metres = nice * mag;
+    const barPx = metres / map.metresPerPixel;
+    const label = metres >= 1000 ? `${metres / 1000} km` : `${metres} m`;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+    ctx.fillRect(7, h - 22, Math.min(barPx + 14, w - 14), 16);
+    ctx.strokeStyle = "#10454f";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(12, h - 13);
+    ctx.lineTo(12 + barPx, h - 13);
+    ctx.moveTo(12, h - 16);
+    ctx.lineTo(12, h - 10);
+    ctx.moveTo(12 + barPx, h - 16);
+    ctx.lineTo(12 + barPx, h - 10);
+    ctx.stroke();
+    ctx.fillStyle = "#10454f";
+    ctx.font = "10px 'Segoe UI', Arial, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(label, 14 + barPx, h - 10);
+  }
+
+  /* ---- full-resolution panorama and metadata downloads ---- */
+
+  function downloadFull() {
+    if (!state.pano || state.pending || state.saving || state.fullSaving || state.metaSaving) return;
+    busy("Downloading the full-resolution panorama…");
+    state.fullSaving = true;
+    state.progress = { text: "Fetching full-resolution tiles…", ratio: 0 };
+    sync();
+    ask({ action: "pano-full", pano: state.pano }).then(result => {
+      state.fullSaving = false;
+      state.progress = null;
+      if (!result.ok) return fail(result.error);
+      clear(`saved full panorama · ${result.width}×${result.height} · ${(result.bytes / 1048576).toFixed(1)} MB`);
+    }).catch(error => {
+      state.fullSaving = false;
+      state.progress = null;
+      fail(error instanceof Error ? error.message : String(error));
+    });
+  }
+
+  function downloadMetadata() {
+    if (!state.pano || state.pending || state.saving || state.fullSaving || state.metaSaving) return;
+    busy("Downloading panorama metadata…");
+    state.metaSaving = true;
+    sync();
+    ask({
+      action: "pano-metadata",
+      pano: state.pano,
+      view: {
+        compass: Math.round(state.compass * 100) / 100,
+        headingCompass: core.compassPoint(state.compass),
+        pitch: Math.round(state.pitch * 100) / 100,
+        zoomFactor: Math.round(state.zoomFactor * 1000) / 1000,
+        horizontalFov: Math.round(state.horizontalFov * 10) / 10,
+        verticalFov: Math.round(state.verticalFov * 10) / 10,
+        inside360View: state.inside
+      },
+      basemap: {
+        provider: core.BASEMAP_ATTRIBUTION,
+        zoom: state.mapZoom,
+        lang: state.mapLang,
+        includeLabels: true
+      },
+      buildings: state.buildings
+    }).then(result => {
+      state.metaSaving = false;
+      if (!result.ok) return fail(result.error);
+      clear(`saved metadata · ${result.filename}`);
+    }).catch(error => {
+      state.metaSaving = false;
+      fail(error instanceof Error ? error.message : String(error));
+    });
+  }
+
+  chrome.runtime.onMessage.addListener(message => {
+    if (message?.channel !== "open3dhk-sv-worker" || message.type !== "pano-progress") return;
+    if (!state.fullSaving) return;
+    if (message.phase === "tiles") {
+      const ratio = message.total ? message.done / message.total : 0;
+      state.progress = {
+        text: `Fetching full panorama · ${message.done}/${message.total} tiles (${Math.round(ratio * 100)}%)`,
+        ratio: ratio * 0.9
+      };
+    } else if (message.phase === "encode") {
+      state.progress = { text: "Stitching and encoding full panorama…", ratio: 0.95 };
+    }
+    sync();
+  });
 
   let noteTimer = null;
   let histSig = "";
@@ -548,6 +2334,7 @@
     state.error = null;
     state.note = message;
     state.pending = true;
+    state.menuOpen = false;
     sync();
   }
 
@@ -556,6 +2343,10 @@
     state.note = "";
     state.pending = false;
     state.saving = false;
+    state.fullSaving = false;
+    state.metaSaving = false;
+    state.progress = null;
+    state.menuOpen = false;
     sync();
   }
 
@@ -571,6 +2362,7 @@
 
   function close() {
     state.open = false;
+    state.menuOpen = false;
     sync();
   }
 
@@ -609,21 +2401,44 @@
 
   /* ---- the flow ---- */
 
-  async function resolve(lat, lng, compass) {
+  // Only the newest search may land: two point-to-go requests can be in flight at once, and the
+  // older one answering later would teleport the view back to the place that was just superseded.
+  let resolveSeq = 0;
+
+  async function resolve(lat, lng, compass, label) {
     state.open = true;
+    state.search = label || null;
+    const seq = ++resolveSeq;
     busy("Asking Google for imagery…");
     try {
       const result = await ask({ action: "resolve", lat, lng, radius: 60 });
-      if (!result.ok) return fail(result.error);
+      if (seq !== resolveSeq) return;
+      if (!result.ok) { fail(state.search ? `${state.search} · ${result.error}` : result.error); return; }
+      if (state.inside && state.pano && result.pano.panoId === state.pano.panoId) {
+        // Google answered with the panorama you are already standing in, so there is no imagery at
+        // the place that was aimed at. Keep the target and its pin - the walk continues from it -
+        // instead of re-downloading the same image and snapping the camera back.
+        clear("");
+        return;
+      }
+      state.walk = null;
+      toPage("walk-clear", {});
       await adopt(result.pano, compass);
     } catch (error) {
+      if (seq !== resolveSeq) return;
       // Anything unexpected must still end the busy state, or the icon spins forever.
       fail(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (seq === resolveSeq) state.search = null;
     }
   }
 
   async function adopt(pano, compass) {
     state.pano = pano;
+    state.eyeHeight = Number.isFinite(pano.elevation) ? pano.elevation + 2.5 : null;
+    state.groundHeight = Number.isFinite(pano.elevation) ? pano.elevation : null;
+    loadBuildings();
+    loadRoads();
     // While already inside the view, a new image replaces the old one in place: the page world
     // keeps the camera's heading, pitch and zoom, so the panel must not reset them here.
     if (!state.inside) {
@@ -633,7 +2448,7 @@
       state.pitch = 0;
     }
     state.bytes = null;
-    busy(`${pano.panoId} · fetching the 360 image…`);
+    busy("Fetching the 360 image…");
     await loadPreview();
   }
 
@@ -752,17 +2567,29 @@
   }
 
   function enter() {
-    if (state.inside) return leave();
-    if (!state.inScene || state.pending) return;
+    if (state.inside || !state.inScene || state.pending) return;
     toPage("view-enter", { compass: state.compass, pitch: state.pitch });
     state.open = false;
     sync();
   }
 
-  function leave() {
-    toPage("view-leave", {});
+  // Exit is also clear: leave the 360 view, remove the panorama from the map, and hide its info.
+  function clearPano() {
+    toPage("view-remove", {});
+    state.inScene = false;
     state.inside = false;
-    state.open = true;
+    state.pano = null;
+    state.bytes = null;
+    state.map = null;
+    state.buildings = [];
+    state.occluders = [];
+    state.roads = [];
+    state.selectedBuildingId = null;
+    state.eyeHeight = null;
+    state.groundHeight = null;
+    state.open = false;
+    state.menuOpen = false;
+    state.note = "";
     sync();
   }
 
@@ -818,6 +2645,10 @@
     else if (message.type === "error") fail(message.error);
     else if (message.type === "view-loaded") {
       state.inScene = true;
+      state.eyeHeight = Number.isFinite(message.eyeHeight) ? message.eyeHeight : state.eyeHeight;
+      state.groundHeight = Number.isFinite(message.groundHeight) ? message.groundHeight : state.groundHeight;
+      loadBuildings();
+      sendRoads();
       state.alpha = Number(message.alpha) || state.alpha;
       clear(`360 view · ${message.width}×${message.height} · ${message.eyeHeight.toFixed(1)} m eye`);
       // The camera goes to the pano's eye point and the pano is drawn over the mesh there;
@@ -829,6 +2660,11 @@
       setTimeout(() => { if (!state.pending && !state.saving) warmHistory(); }, 1500);
     }
     else if (message.type === "view-height") {
+      if (state.pano && message.panoId === state.pano.panoId) {
+        state.eyeHeight = Number.isFinite(message.eyeHeight) ? message.eyeHeight : state.eyeHeight;
+        state.groundHeight = Number.isFinite(message.groundHeight) ? message.groundHeight : state.groundHeight;
+        loadBuildings();
+      }
       clear(`eye point refined to the mesh · ${message.eyeHeight.toFixed(1)} m eye`);
     }
     else if (message.type === "view-aligned") {
@@ -841,6 +2677,15 @@
       // Jumping to a surrounding panorama keeps the compass you were looking at.
       resolve(message.lat, message.lng, message.compass);
     }
+    else if (message.type === "ground-picked") {
+      // Point-to-go: the spot aimed at in the photo (or walked to with the arrow keys) decides
+      // where the next panorama is searched for, and the compass you were looking at is kept.
+      resolve(message.lat, message.lng, message.compass);
+    }
+    else if (message.type === "walk-state") {
+      state.walk = message.active ? { lat: message.lat, lng: message.lng, offsetMeters: message.offsetMeters, compassPoint: message.compassPoint } : null;
+      if (state.map) drawMap();
+    }
     else if (message.type === "view-alpha") {
       state.alpha = Number(message.alpha) || state.alpha;
     }
@@ -850,11 +2695,30 @@
       // neighbour jumps carry the heading and orientation the user is actually looking at.
       if (Number.isFinite(message.compass)) state.compass = core.normalizeHeading(message.compass);
       if (Number.isFinite(message.pitch)) state.pitch = message.pitch;
+      if (Number.isFinite(message.horizontalFov)) state.horizontalFov = message.horizontalFov;
+      if (Number.isFinite(message.verticalFov)) state.verticalFov = message.verticalFov;
+    }
+    else if (message.type === "view-select-building") {
+      state.selectedBuildingId = message.id || null;
+      if (state.map) drawMap();
+    }
+    else if (message.type === "view-pose") {
+      if (Number.isFinite(message.compass)) state.compass = core.normalizeHeading(message.compass);
+      if (Number.isFinite(message.pitch)) state.pitch = message.pitch;
+      if (Number.isFinite(message.horizontalFov)) state.horizontalFov = message.horizontalFov;
+      if (Number.isFinite(message.verticalFov)) state.verticalFov = message.verticalFov;
+      if (Number.isFinite(message.zoom)) state.zoomFactor = message.zoom;
+      if (state.map) drawMap();
     }
     else if (message.type === "view-left" || message.type === "view-removed") {
       state.inside = false;
-      if (message.type === "view-removed") state.inScene = false;
-      state.open = message.type === "view-removed" ? false : true;
+      state.open = false;
+      state.menuOpen = false;
+      if (message.type === "view-removed") {
+        state.inScene = false;
+        state.pano = null;
+        state.map = null;
+      }
     }
     else return;
     sync();

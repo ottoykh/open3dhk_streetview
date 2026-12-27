@@ -178,6 +178,38 @@
   height: 12px;
 }
 
+.svk-map-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin-left: auto;
+  cursor: pointer;
+}
+
+.svk-map-chip[hidden] {
+  display: none;
+}
+
+.svk-map-chip svg {
+  width: 13px;
+  height: 13px;
+}
+
+.svk-map-chip:hover {
+  border-color: var(--svk-blue);
+  background: #eaf3fb;
+  color: var(--svk-blue);
+}
+
+.svk-map-chip[aria-pressed="true"] {
+  border-color: #bcd6de;
+  background: #e6f4f1;
+  color: var(--svk-teal);
+}
+
 .svk-line {
   margin: 0 0 8px;
   color: var(--svk-muted);
@@ -268,57 +300,54 @@
 
 .svk-actions {
   display: flex;
-  gap: 6px;
+  gap: 8px;
 }
 
 .svk-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: 1 1 0;
   height: 34px;
   padding: 0;
   border: 1px solid #c7cbd1;
-  border-radius: 9px;
+  border-radius: 8px;
   background: #fff;
   color: var(--svk-blue);
   cursor: pointer;
 }
 
-.svk-actions button:hover {
-  background: #eaf3fb;
+/* One primary action (Exit) and one secondary action (Download): no competing colours. */
+.svk-actions button[data-label="exit"] {
   border-color: var(--svk-blue);
-  transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(0, 112, 192, 0.22);
+  background: var(--svk-blue);
+  color: #fff;
 }
 
-.svk-actions button[data-label="save photo"] {
+.svk-actions button[data-label="exit"]:hover {
+  border-color: #005fa3;
+  background: #005fa3;
+}
+
+.svk-actions button[data-label="download"] {
+  border-color: #bcd6de;
   color: var(--svk-green);
 }
 
-.svk-actions button[data-label="save photo"]:hover {
-  background: #e6f4ea;
+.svk-actions button[data-label="download"]:hover,
+.svk-actions button[data-label="download"][aria-expanded="true"] {
   border-color: var(--svk-green);
-  box-shadow: 0 4px 12px rgba(24, 128, 56, 0.2);
-}
-
-.svk-actions button[data-label="clear"] {
-  color: var(--svk-red);
-}
-
-.svk-actions button[data-label="clear"]:hover {
-  background: #fce8e6;
-  border-color: var(--svk-red);
-  box-shadow: 0 4px 12px rgba(179, 38, 30, 0.2);
+  background: #e6f4ea;
 }
 
 .svk-actions button:active {
-  transform: translateY(0) scale(0.96);
+  opacity: 0.85;
 }
 
 .svk-actions button:disabled,
 .svk-spin input:disabled {
   opacity: 0.4;
   cursor: default;
-  transform: none;
-  box-shadow: none;
 }
 
 .svk-ic {
@@ -327,13 +356,24 @@
 
 .svk-ic svg {
   display: block;
-  width: 18px;
-  height: 18px;
-  margin: auto;
+  width: 16px;
+  height: 16px;
 }
 
 .svk-ic svg:not([stroke]) {
   fill: currentColor;
+}
+
+.svk-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .svk-sr {
@@ -442,4 +482,414 @@
   fill: #d8ecf8;
   opacity: 1;
   filter: drop-shadow(0 0 7px rgba(0, 112, 192, 0.95)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.5));
+}
+
+/* ---- point-to-go: the aimed target pinned on the mesh, and the row that walks it ---- */
+
+.svk-walk-pin {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  pointer-events: none;
+}
+
+.svk-walk-pin svg {
+  width: 22px;
+  height: 22px;
+  fill: #e67e22;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.7));
+}
+
+.svk-walk-pin span {
+  padding: 1px 5px;
+  border-radius: 7px;
+  background: rgba(20, 24, 28, 0.82);
+  color: #fff;
+  font: 600 11px/1.35 "Segoe UI", Tahoma, Arial, sans-serif;
+  white-space: nowrap;
+}
+
+/* Riding a frame edge means the target itself is outside the frame, so the pin says "that way"
+   rather than "there" — keep it visibly secondary to a pin sitting on the spot. */
+.svk-walk-pin.svk-edge svg {
+  fill: #f2a860;
+  opacity: 0.85;
+}
+
+.svk-walk-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-top: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.svk-walk-text {
+  flex: 1 1 auto;
+  color: #4a5a63;
+  font: 500 10.5px/1.3 "Segoe UI", Tahoma, Arial, sans-serif;
+}
+
+.svk-walk-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(0, 112, 192, 0.35);
+  border-radius: 5px;
+  background: #fff;
+  color: #0d5c8a;
+  font: 600 12px/1 "Segoe UI", Tahoma, Arial, sans-serif;
+  cursor: pointer;
+}
+
+.svk-walk-btn:hover,
+.svk-walk-btn:focus-visible {
+  background: #d8ecf8;
+  border-color: #0070c0;
+}
+
+/* ---- floating building centroid labels in the 360 view (LandsD WFS) ---- */
+
+
+#svk-labels {
+  z-index: 1;
+  font: 12px/1.3 "Segoe UI", Tahoma, Arial, sans-serif;
+}
+
+.svk-bldg {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.svk-bldg.selected .svk-bldg-card {
+  border-color: #d93025;
+  background: #fff6f5;
+  box-shadow: 0 2px 10px rgba(217, 48, 37, 0.35);
+}
+
+.svk-bldg.selected .svk-bldg-dot {
+  border-color: #d93025;
+}
+
+.svk-bldg-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 8px;
+  height: 8px;
+  border: 2px solid #b26a00;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.svk-bldg-card {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border: 1px solid rgba(178, 106, 0, 0.55);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  text-align: center;
+  white-space: nowrap;
+}
+
+.svk-bldg-tc {
+  color: #10454f;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.svk-bldg-en {
+  color: #5f6368;
+  font-size: 9.5px;
+}
+
+/* Street names on the pano: small, 35% opacity, oriented along the street line (road not drawn). */
+/* Street names painted on the road surface, the way Google Street View does it: the text lies
+ * flat on the tarmac inside a CSS 3D scene (100 px per metre, east / south / up axes), so the
+ * browser's perspective gives the same foreshortening as the pano. */
+#svk-ground {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  display: none;
+  overflow: hidden;
+}
+
+#svk-ground-scene {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  transform-style: preserve-3d;
+}
+
+.svk-road {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-style: preserve-3d;
+  pointer-events: none;
+  text-align: center;
+  white-space: nowrap;
+  font-family: "Segoe UI", "Microsoft JhengHei", Arial, sans-serif;
+}
+
+.svk-road-tc {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-size: 200px;            /* 2.0 m tall glyphs */
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 40px;       /* 0.4 m of tracking, like painted road lettering */
+  color: #fff;
+  transform: translate(calc(-50% - 20px), -50%);
+  text-shadow: 0 0 24px rgba(0, 0, 0, 0.5), 0 3px 8px rgba(0, 0, 0, 0.45);
+}
+
+.svk-road-en {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-size: 110px;            /* 1.05 m tall */
+  line-height: 1;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.88);
+  transform: translate(-50%, calc(-50% + 168px));
+  text-shadow: 0 0 20px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.4);
+}
+
+/* ---- integrated download menu, progress bar and LandsD minimap ---- */
+
+.svk-save-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 6px;
+  border: 1px solid #bcd6de;
+  border-radius: 9px;
+  background: #f7fbfc;
+  animation: svk-pop-in 0.14s ease;
+}
+
+.svk-save-menu[hidden] {
+  display: none;
+}
+
+.svk-save-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--svk-deep);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.svk-save-menu button:hover {
+  border-color: var(--svk-green);
+  background: #eaf6ee;
+}
+
+.svk-save-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.svk-save-ic {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: 5px;
+  background: #e6f4ea;
+  color: var(--svk-green);
+}
+
+.svk-save-ic svg {
+  width: 14px;
+  height: 14px;
+}
+
+.svk-progress {
+  margin-top: 8px;
+}
+
+.svk-progress[hidden] {
+  display: none;
+}
+
+.svk-progress-text {
+  margin-bottom: 4px;
+  color: var(--svk-deep);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.svk-progress-track {
+  height: 5px;
+  border-radius: 3px;
+  background: #dfe8ed;
+  overflow: hidden;
+}
+
+.svk-progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--svk-blue), var(--svk-teal));
+  transition: width 0.2s ease;
+}
+
+#svk-map-card {
+  position: fixed;
+  left: 18px;
+  bottom: 30px;
+  width: 198px;
+  padding: 8px;
+  border: 1px solid var(--svk-edge);
+  border-radius: 12px;
+  background: var(--svk-paper);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+  pointer-events: auto;
+}
+
+#svk-map-card[hidden] {
+  display: none;
+}
+
+.svk-map-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.svk-map-heading {
+  color: var(--svk-deep);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.svk-map-fov {
+  flex: 1 1 auto;
+  color: var(--svk-muted);
+  font-size: 9.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.svk-map-lang {
+  display: flex;
+  gap: 2px;
+}
+
+.svk-map-lang button {
+  padding: 1px 3px;
+  border: 1px solid #c7d5dc;
+  border-radius: 4px;
+  background: #fff;
+  color: var(--svk-muted);
+  font-size: 9px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.svk-map-lang button[aria-pressed="true"] {
+  border-color: var(--svk-blue);
+  background: var(--svk-blue);
+  color: #fff;
+}
+
+#svk-map-canvas {
+  display: block;
+  width: 180px;
+  height: 180px;
+  border: 1px solid #c9d4da;
+  border-radius: 8px;
+  background: #edf2f5;
+}
+
+.svk-map-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.svk-map-foot button {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid #c7cbd1;
+  border-radius: 5px;
+  background: #fff;
+  color: var(--svk-blue);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.svk-map-foot button:hover {
+  background: #eaf3fb;
+  border-color: var(--svk-blue);
+}
+
+.svk-map-zoom {
+  min-width: 22px;
+  color: var(--svk-deep);
+  font-size: 10px;
+  font-weight: 650;
+  text-align: center;
+}
+
+.svk-map-attr {
+  flex: 1 1 auto;
+  color: var(--svk-muted);
+  font-size: 8.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  #svk-map-card {
+    bottom: 84px;
+    width: 168px;
+    padding: 6px;
+  }
+  #svk-map-canvas {
+    width: 154px;
+    height: 154px;
+  }
 }

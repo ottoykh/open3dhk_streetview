@@ -12,6 +12,38 @@
   const CB_CLIENT = "maps_sv.tactile";
   const ANTI_HIJACK = ")]}'";
 
+  // Lands Department Map API (XYZ basemap tiles, WGS84 / Web Mercator). The new domain is the
+  // current one; the old one stays as a fallback until it is retired on 15 March 2027.
+  // Documented at https://portal.csdi.gov.hk/csdi-webpage/apidoc/TopographicMapAPI
+  // and https://portal.csdi.gov.hk/csdi-webpage/apidoc/MapLabelAPI
+  const BASEMAP_HOSTS = [
+    "https://mapapi.hkmapservice.gov.hk",
+    "https://mapapi.geodata.gov.hk"
+  ];
+  const BASEMAP_PATH = "/gs/api/v1.0.0/xyz/basemap/WGS84";
+  // The label layer is a transparent PNG of place names, drawn over the basemap.
+  const LABEL_PATH = "/gs/api/v1.0.0/xyz/label/hk";
+  const LABEL_LANGUAGES = ["en", "tc", "sc"];
+  const BASEMAP_TILE_SIZE = 256;
+  const BASEMAP_MIN_ZOOM = 0;
+  const BASEMAP_MAX_ZOOM = 20;
+  const BASEMAP_ATTRIBUTION = "Map from Lands Department";
+  // LandsD building footprints (WFS / GeoJSON), for centroid labels near the viewpoint.
+  const WFS_BUILDING_URL =
+    "https://portal.csdi.gov.hk/server/services/common/landsd_rcd_1637211194312_35158/MapServer/WFSServer";
+  const WFS_ROAD_URL =
+    "https://portal.csdi.gov.hk/server/services/common/landsd_rcd_1637310758814_80061/MapServer/WFSServer";
+  const BUILDING_LABEL_RADIUS = 100;
+  const ROAD_LABEL_RADIUS = 150;
+  const ROAD_MAX_LABELS = 12;
+  // Building footprints are fetched and cached in larger area tiles (300 m radius around a
+  // 200 m grid node), then filtered per exact viewpoint for distance, bearing and occlusion.
+  const BUILDING_CACHE_TILE_RADIUS = 300;
+  const BUILDING_CACHE_GRID_METERS = 200;
+  // Open3DHK's own map imagery stays under the site's licence, so only the LandsD tiles
+  // carry an attribution line in the minimap.
+  const DEFAULT_LOCALE = "en";
+
   const errors = {
     noKey: "No Google API key is needed by this extension.",
     coordinates: "Enter a latitude between -90 and 90 and a longitude between -180 and 180.",
@@ -300,6 +332,31 @@
     return Math.hypot(lat, lng);
   }
 
+  // WGS84 meridian and parallel arc lengths per degree. The 111320 m/deg mean-radius constant the
+  // distance readouts use is 0.4% long in Hong Kong, which is 2 cm on a 5 m keyboard step; these
+  // make a moved metre the same length as a measured metre.
+  function metresPerDegree(latDeg) {
+    const a = 6378137, e2 = 0.00669437999014;
+    const s = Math.sin((Number(latDeg) * Math.PI) / 180);
+    const w = Math.sqrt(1 - e2 * s * s);
+    return [
+      (Math.PI / 180) * a * (1 - e2) / (w * w * w),
+      (Math.PI / 180) * a * Math.cos((Number(latDeg) * Math.PI) / 180) / w
+    ];
+  }
+
+  // Shift a geodetic position by local east/north metres (the eye's tangent plane).
+  function offsetByMetres(lat, lng, east, north) {
+    const [mLat, mLng] = metresPerDegree(lat);
+    return { lat: lat + north / mLat, lng: lng + east / mLng };
+  }
+
+  // Exact ground distance for the walk readout, in metres.
+  function preciseMetres(latFrom, lngFrom, latTo, lngTo) {
+    const [mLat, mLng] = metresPerDegree((latFrom + latTo) / 2);
+    return Math.hypot((latTo - latFrom) * mLat, (lngTo - lngFrom) * mLng);
+  }
+
   function angleDifference(a, b) {
     return Math.abs(((normalizeHeading(a) - normalizeHeading(b) + 540) % 360) - 180);
   }
@@ -323,14 +380,1012 @@
     return `streetview_${pano.panoId}_${stamp}_${suffix}.${extension}`;
   }
 
+  /* ---- LandsD basemap + label tiles (Web Mercator / WGS84 XYZ) ---- */
+
+  function labelLanguage(locale) {
+    const value = String(locale || DEFAULT_LOCALE).toLowerCase();
+    if (value.startsWith("tc") || value === "zh-hk" || value === "zh-mo" || value === "zh-hant") return "tc";
+    if (value.startsWith("sc") || value === "zh-cn" || value === "zh-sg" || value === "zh-hans") return "sc";
+    return "en";
+  }
+
+  function basemapTileUrl(z, x, y, options = {}) {
+    const host = BASEMAP_HOSTS[Number(options.hostIndex) || 0] || BASEMAP_HOSTS[0];
+    const zoom = Math.min(BASEMAP_MAX_ZOOM, Math.max(BASEMAP_MIN_ZOOM, Number(z)));
+    if (options.layer === "label") {
+      const lang = LABEL_LANGUAGES.includes(options.lang) ? options.lang : "en";
+      return `${host}${LABEL_PATH}/${lang}/WGS84/${zoom}/${x}/${y}.png`;
+    }
+    return `${host}${BASEMAP_PATH}/${zoom}/${x}/${y}.png`;
+  }
+
+  // Fractional XYZ tile coordinates for a WGS84 point at a given zoom.
+  function mercatorTile(lat, lng, zoom) {
+    const z = Math.min(BASEMAP_MAX_ZOOM, Math.max(BASEMAP_MIN_ZOOM, Number(zoom)));
+    const n = 2 ** z;
+    const fx = ((Number(lng) + 180) / 360) * n;
+    const rad = (Number(lat) * Math.PI) / 180;
+    const fy = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+    return { z, x: Math.floor(fx), y: Math.floor(fy), fx, fy };
+  }
+
+  // Ground resolution of a Web Mercator tile at this latitude and zoom, in metres / pixel.
+  function mercatorMetresPerPixel(lat, zoom) {
+    return (40075016.68557849 * Math.cos((Number(lat) * Math.PI) / 180)) /
+      (BASEMAP_TILE_SIZE * 2 ** Number(zoom));
+  }
+
+  /* Tiles needed to cover a north-up width x height minimap centred on lat/lng.
+   * cx/cy are world-pixel coordinates of the centre; a tile (x,y) goes at
+   * (x * T - cx + width/2, y * T - cy + height/2). */
+  function basemapPlan(options) {
+    const { lat, lng } = parseCoordinates(options.lat, options.lng);
+    const zoom = Math.min(BASEMAP_MAX_ZOOM, Math.max(BASEMAP_MIN_ZOOM, Math.round(Number(options.zoom ?? 16))));
+    const width = Math.max(1, Math.round(Number(options.width) || 240));
+    const height = Math.max(1, Math.round(Number(options.height) || 240));
+    const lang = labelLanguage(options.lang);
+    const includeLabels = options.includeLabels !== false;
+    const center = mercatorTile(lat, lng, zoom);
+    const cx = center.fx * BASEMAP_TILE_SIZE;
+    const cy = center.fy * BASEMAP_TILE_SIZE;
+    const left = cx - width / 2;
+    const top = cy - height / 2;
+    const minX = Math.floor(left / BASEMAP_TILE_SIZE);
+    const maxX = Math.floor((left + width - 1) / BASEMAP_TILE_SIZE);
+    const minY = Math.floor(top / BASEMAP_TILE_SIZE);
+    const maxY = Math.floor((top + height - 1) / BASEMAP_TILE_SIZE);
+    const tiles = [];
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let x = minX; x <= maxX; x += 1) {
+        tiles.push({
+          x, y, z: zoom,
+          layer: "basemap",
+          url: basemapTileUrl(zoom, x, y, { layer: "basemap", hostIndex: options.hostIndex })
+        });
+        if (includeLabels) {
+          tiles.push({
+            x, y, z: zoom,
+            layer: "label",
+            url: basemapTileUrl(zoom, x, y, { layer: "label", lang, hostIndex: options.hostIndex })
+          });
+        }
+      }
+    }
+    return {
+      zoom, width, height, lang, includeLabels, center: { lat, lng },
+      cx, cy, metresPerPixel: mercatorMetresPerPixel(lat, zoom),
+      attribution: BASEMAP_ATTRIBUTION, tiles
+    };
+  }
+
+  const COMPASS_POINTS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+
+  function compassPoint(heading) {
+    return COMPASS_POINTS[Math.round(normalizeHeading(heading) / 22.5) % 16];
+  }
+
+  // Match lensTan() in page.js: Cesium's fov is vertical in landscape, horizontal in portrait.
+  function fovDegrees(fovRad, aspect) {
+    const half = Number(fovRad) / 2;
+    const a = Number(aspect) > 0 ? Number(aspect) : 1;
+    const [tanH, tanV] = a >= 1
+      ? [Math.tan(half), Math.tan(half) / a]
+      : [Math.tan(half) * a, Math.tan(half)];
+    return { horizontal: (2 * Math.atan(tanH) * 180) / Math.PI, vertical: (2 * Math.atan(tanV) * 180) / Math.PI };
+  }
+
+  /* Everything worth keeping about a panorama, in one downloadable JSON document.
+   * All distances are metres, all angles degrees clockwise from true north. */
+  function metadataDocument(pano, extras = {}) {
+    if (!pano || !pano.panoId) throw new Error(errors.metadata);
+    const sizes = (pano.imageSizes || []).map(([height, width], zoom) => ({
+      zoom, width, height,
+      cols: Math.ceil(width / pano.tileSize.width),
+      rows: Math.ceil(height / pano.tileSize.height)
+    }));
+    const full = sizes[sizes.length - 1] || null;
+    return {
+      generator: "Open3DHK Street View (keyless)",
+      version: "0.2.0",
+      generatedAt: new Date().toISOString(),
+      panorama: {
+        panoId: pano.panoId,
+        latitude: pano.lat,
+        longitude: pano.lng,
+        poseHeading: pano.poseHeading,
+        lookBackHeading: pano.lookBackHeading ?? null,
+        headingCompass: compassPoint(pano.poseHeading),
+        pitchUp: pano.pitchUp ?? null,
+        roll: pano.roll ?? null,
+        elevationMeters: pano.elevation ?? null,
+        cameraHeightMeters: pano.cameraHeight ?? null,
+        countryCode: pano.countryCode ?? null,
+        captureDate: pano.captureDate ?? null,
+        address: pano.address || [],
+        source: pano.source ?? null,
+        copyright: pano.copyright ?? null
+      },
+      imagery: {
+        maxZoom: pano.maxZoom,
+        tileSize: pano.tileSize,
+        levels: sizes,
+        fullResolution: full ? { zoom: full.zoom, width: full.width, height: full.height, tiles: full.cols * full.rows } : null
+      },
+      navigation: {
+        linkCount: pano.linkCount ?? 0,
+        neighbours: (pano.neighbours || []).map(n => ({
+          panoId: n.panoId,
+          latitude: n.lat,
+          longitude: n.lng,
+          captureDate: n.captureDate ?? null,
+          distanceMeters: n.distanceMeters,
+          bearingFromPano: n.bearingFromPano,
+          linkBearing: n.linkBearing ?? null,
+          poseHeading: n.poseHeading ?? null
+        }))
+      },
+      view: extras.view || null,
+      basemap: extras.basemap || null,
+      buildingsWithinRadius: (extras.buildings || []).map(({ rings, blockShapes, allBlockShapes, ...rest }) => rest),
+      buildingRadiusMeters: extras.buildingRadiusMeters ?? BUILDING_LABEL_RADIUS,
+      notes: {
+        coordinateSystem: "WGS84",
+        headingConvention: "degrees clockwise from true north",
+        basemapAttribution: BASEMAP_ATTRIBUTION
+      }
+    };
+  }
+
+  /* ---- LandsD building footprints near the panorama (WFS / GeoJSON) ---- */
+
+  function buildingUrl(lat, lng, radiusMeters = BUILDING_LABEL_RADIUS, count = 600) {
+    const where = parseCoordinates(lat, lng);
+    const radius = Math.min(600, Math.max(1, Number(radiusMeters) || BUILDING_LABEL_RADIUS));
+    // Query a slightly wider envelope so footprints that cross the 20 m circle are included,
+    // then filter by centroid distance when parsing.
+    const dLat = (radius * 1.4) / 111320;
+    const dLng = (radius * 1.4) / (111320 * Math.cos((where.lat * Math.PI) / 180));
+    const lower = `${(where.lat - dLat).toFixed(6)} ${(where.lng - dLng).toFixed(6)}`;
+    const upper = `${(where.lat + dLat).toFixed(6)} ${(where.lng + dLng).toFixed(6)}`;
+    const filter = `<Filter><Intersects><PropertyName>SHAPE</PropertyName>` +
+      `<gml:Envelope srsName='EPSG:4326'><gml:lowerCorner>${lower}</gml:lowerCorner>` +
+      `<gml:upperCorner>${upper}</gml:upperCorner></gml:Envelope></Intersects></Filter>`;
+    const query = new URLSearchParams({
+      service: "wfs", request: "GetFeature", typenames: "Building",
+      outputFormat: "geojson", count: String(count), srsName: "EPSG:4326", filter
+    });
+    return `${WFS_BUILDING_URL}?${query}`;
+  }
+
+  function ringMeasure(ring) {
+    if (!Array.isArray(ring) || ring.length < 3) return null;
+    let area2 = 0, cx = 0, cy = 0;
+    for (let i = 0; i < ring.length - 1; i += 1) {
+      const a = ring[i], b = ring[i + 1];
+      if (!Array.isArray(a) || !Array.isArray(b) || !Number.isFinite(a[0]) || !Number.isFinite(a[1])
+        || !Number.isFinite(b[0]) || !Number.isFinite(b[1])) return null;
+      const cross = a[0] * b[1] - b[0] * a[1];
+      area2 += cross;
+      cx += (a[0] + b[0]) * cross;
+      cy += (a[1] + b[1]) * cross;
+    }
+    if (Math.abs(area2) < 1e-12) {
+      const n = ring.length - 1;
+      return {
+        lng: ring.slice(0, n).reduce((sum, p) => sum + p[0], 0) / n,
+        lat: ring.slice(0, n).reduce((sum, p) => sum + p[1], 0) / n,
+        area: 0
+      };
+    }
+    return { lng: cx / (3 * area2), lat: cy / (3 * area2), area: Math.abs(area2) / 2 };
+  }
+
+  function geometryCentroid(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return null;
+    const parts = geometry.type === "MultiPolygon" ? geometry.coordinates
+      : geometry.type === "Polygon" ? [geometry.coordinates] : [];
+    let sumLat = 0, sumLng = 0, sumArea = 0;
+    for (const polygon of parts) {
+      const ring = ringMeasure(polygon?.[0]);
+      if (!ring || ring.area <= 0) continue;
+      sumLat += ring.lat * ring.area;
+      sumLng += ring.lng * ring.area;
+      sumArea += ring.area;
+    }
+    if (sumArea > 0) return { lat: sumLat / sumArea, lng: sumLng / sumArea };
+    const first = ringMeasure(parts[0]?.[0]);
+    return first ? { lat: first.lat, lng: first.lng } : null;
+  }
+
+  function pointInRing(lat, lng, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+      const a = ring[i], b = ring[j];
+      if (!Array.isArray(a) || !Array.isArray(b)) continue;
+      if ((a[1] > lat) !== (b[1] > lat) && lng < ((b[0] - a[0]) * (lat - a[1])) / (b[1] - a[1]) + a[0]) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  // Shortest distance in metres from a WGS84 point to a GeoJSON Polygon or MultiPolygon,
+  // so a tower whose facade is 5 m away still counts even if its centroid is 40 m away.
+  function geometryDistanceMetres(geometry, lat, lng) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return Infinity;
+    const polygons = geometry.type === "MultiPolygon" ? geometry.coordinates
+      : geometry.type === "Polygon" ? [geometry.coordinates] : [];
+    const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+    const scaleY = 111320;
+    let best = Infinity;
+    for (const polygon of polygons) {
+      const ring = polygon?.[0];
+      if (!Array.isArray(ring) || ring.length < 3) continue;
+      if (pointInRing(lat, lng, ring)) return 0;
+      const pts = ring.map(p => [(p[0] - lng) * scaleX, (p[1] - lat) * scaleY]);
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+        best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+      }
+    }
+    return best;
+  }
+
+  function geometryRings(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return [];
+    const polygons = geometry.type === "MultiPolygon" ? geometry.coordinates
+      : geometry.type === "Polygon" ? [geometry.coordinates] : [];
+    return polygons.map(p => p?.[0]).filter(ring => Array.isArray(ring) && ring.length >= 3);
+  }
+
+  function parseBuildingBlocks(data, origin, radiusMeters = BUILDING_LABEL_RADIUS) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Math.min(600, Math.max(1, Number(radiusMeters) || BUILDING_LABEL_RADIUS));
+    if (!data || data.type !== "FeatureCollection" || !Array.isArray(data.features)) return [];
+    const blocks = [];
+    for (const feature of data.features) {
+      const p = feature?.properties || {};
+      const nameTC = typeof p.BuildingNameTC === "string" ? p.BuildingNameTC.trim() : "";
+      const nameEN = typeof p.BuildingNameEN === "string" ? p.BuildingNameEN.trim() : "";
+      // Unnamed footprints are still real walls: keep them as occluders so they shadow labelled
+      // buildings, but never annotate them.
+      const anonymous = !nameTC && !nameEN;
+      const centre = geometryCentroid(feature.geometry);
+      if (!centre) continue;
+      const rings = geometryRings(feature.geometry);
+      if (!rings.length) continue;
+      const distanceMeters = geometryDistanceMetres(feature.geometry, where.lat, where.lng);
+      if (distanceMeters > radius) continue;
+      blocks.push({
+        id: String(p.GmlID ?? p.OBJECTID ?? p.BuildingID ?? `${centre.lat},${centre.lng}`),
+        nameTC: nameTC || nameEN,
+        nameEN: nameEN || nameTC,
+        anonymous,
+        lat: centre.lat,
+        lng: centre.lng,
+        distanceMeters,
+        centroidDistanceMeters: metresBetween(where.lat, where.lng, centre.lat, centre.lng),
+        bearingFromPano: bearing(where.lat, where.lng, centre.lat, centre.lng),
+        baseHeight: Number.isFinite(p.BaseHeight) ? p.BaseHeight : null,
+        topHeight: Number.isFinite(p.TopHeight) ? p.TopHeight : null,
+        storeys: Number.isFinite(p.Storeys) ? p.Storeys : null,
+        blockType: p.BuildingBlockType || null,
+        rings
+      });
+    }
+    return blocks;
+  }
+
+  /* ---- 2D line-of-sight against building polygons ---- */
+
+  function pointInRingXY(x, y, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+      const a = ring[i], b = ring[j];
+      if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+    }
+    return inside;
+  }
+
+  function nearestOnRingsXY(x, y, rings) {
+    let best = { x, y, dist: 0 };
+    if (rings.some(ring => pointInRingXY(x, y, ring))) return best;
+    best.dist = Infinity;
+    for (const ring of rings) {
+      for (let i = 0; i < ring.length - 1; i += 1) {
+        const [ax, ay] = ring[i], [bx, by] = ring[i + 1];
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)));
+        const px = ax + t * dx, py = ay + t * dy;
+        const dist = Math.hypot(x - px, y - py);
+        if (dist < best.dist) best = { x: px, y: py, dist };
+      }
+    }
+    return best;
+  }
+
+  function segmentIntersection(a, b, c, d) {
+    const rx = b[0] - a[0], ry = b[1] - a[1];
+    const sx = d[0] - c[0], sy = d[1] - c[1];
+    const denom = rx * sy - ry * sx;
+    if (Math.abs(denom) < 1e-9) return null;
+    const qx = c[0] - a[0], qy = c[1] - a[1];
+    const t = (qx * sy - qy * sx) / denom;
+    const u = (qx * ry - qy * rx) / denom;
+    if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return [a[0] + t * rx, a[1] + t * ry];
+    return null;
+  }
+
+  function pointToSegmentDistance(p, a, b) {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
+  }
+
+  /* Exact 3D occlusion test: does the segment from the eye (0,0,0) to target point (x1,y1,z1)
+   * pass through prism p (local metric rings extruded zb..zt relative to eye) within the
+   * parameter interval [tMin, tMax]? Computes exact 2D crossing intervals of the segment with
+   * the footprint polygon, then intersects them with the height-slab interval [zb/z1, zt/z1]. */
+  const _prismTs = [];
+  function segmentCrossesPrism(p, x1, y1, z1, tMin, tMax) {
+    let tzLo = 0, tzHi = 1;
+    if (z1 > -1e-9 && z1 < 1e-9) {
+      if (p.zb > 0 || p.zt < 0) return false;
+    } else {
+      const inv = 1 / z1;
+      let a = p.zb * inv, b = p.zt * inv;
+      if (a > b) { const tmp = a; a = b; b = tmp; }
+      tzLo = a > 0 ? a : 0; tzHi = b < 1 ? b : 1;
+      if (tzLo > tzHi) return false;
+    }
+    const lo = tMin > tzLo ? tMin : tzLo, hi = tMax < tzHi ? tMax : tzHi;
+    if (lo >= hi - 1e-7) return false;
+    const ts = _prismTs;
+    ts.length = 0;
+    ts.push(lo, hi);
+    const rings = p.rings;
+    for (let r = 0; r < rings.length; r += 1) {
+      const ring = rings[r], n = ring.length;
+      for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+        const ax = ring[j][0], ay = ring[j][1];
+        const sx = ring[i][0] - ax, sy = ring[i][1] - ay;
+        const denom = x1 * sy - y1 * sx;
+        if (denom > -1e-12 && denom < 1e-12) continue;
+        const t = (ax * sy - ay * sx) / denom;
+        if (t <= lo || t >= hi) continue;
+        const u = (ax * y1 - ay * x1) / denom;
+        if (u >= 0 && u <= 1) ts.push(t);
+      }
+    }
+    ts.sort((a, b) => a - b);
+    for (let k = 0; k < ts.length - 1; k += 1) {
+      const ta = ts[k], tb = ts[k + 1];
+      if (tb - ta < 1e-7) continue;
+      const tm = (ta + tb) * 0.5, mx = x1 * tm, my = y1 * tm;
+      for (let r = 0; r < rings.length; r += 1) {
+        if (pointInRingXY(mx, my, rings[r])) return true;
+      }
+    }
+    return false;
+  }
+
+  /* Line-of-sight from the 3D eye point against every building's 3D prism volume (BaseHeight to
+   * TopHeight in the same datum as the label projection). Also tracks 2D polygon ray casting for
+   * candidate facade points and angular spans. An annotation is only kept when a 3D-unoccluded
+   * base-level anchor point on the building itself exists from this eye; otherwise it is removed. */
+  function filterVisibleBuildings(blocks, origin, labelRadius = BUILDING_LABEL_RADIUS, minFrontFraction = 0.35) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Number.isFinite(labelRadius) ? labelRadius : BUILDING_LABEL_RADIUS;
+    const scaleX = 111320 * Math.cos((where.lat * Math.PI) / 180);
+    const scaleY = 111320;
+    const groupKey = b => b.anonymous ? `anon:${b.id}` : (b.nameTC || b.nameEN.toUpperCase());
+
+    // LandsD BaseHeight/TopHeight are absolute mPD elevations, not heights above local ground
+    // (median BaseHeight measures 432 m at Victoria Peak against 4 m in Causeway Bay), while the
+    // caller's eyeHeight/groundHeight arrive either from Cesium (ellipsoid) or from Google (MSL).
+    // Only their difference - the camera's stand above the surface it was shot from - is free of
+    // datum, so anchor that stand to the median base of the surrounding buildings instead of to
+    // either absolute number.
+    const nearbyBases = [];
+    for (const b of blocks) {
+      if (Number.isFinite(b.baseHeight) && b.distanceMeters <= 60) nearbyBases.push(b.baseHeight);
+    }
+    nearbyBases.sort((a, b) => a - b);
+    const baseGround = nearbyBases.length ? nearbyBases[Math.floor(nearbyBases.length / 2)] : null;
+    const reported = Number.isFinite(origin.eyeHeight) && Number.isFinite(origin.groundHeight)
+      ? origin.eyeHeight - origin.groundHeight : null;
+    const stand = reported !== null && reported > 0 && reported < 12 ? reported : 2.5;
+    const groundEstimate = baseGround !== null ? baseGround
+      : (Number.isFinite(origin.groundHeight) ? origin.groundHeight : 0);
+    const eyeZ = groundEstimate + stand;
+
+    // Assign integer group ids so segments store a number rather than a string reference.
+    const groupIds = new Map();
+    const groupList = [];
+    const groupIdOf = key => {
+      let id = groupIds.get(key);
+      if (id === undefined) {
+        id = groupList.length;
+        groupIds.set(key, id);
+        groupList.push(key);
+      }
+      return id;
+    };
+
+    const rawSegs = [];
+    const insideGroup = new Set();
+    const prisms = [];
+
+    for (let bi = 0; bi < blocks.length; bi += 1) {
+      const b = blocks[bi];
+      const gid = groupIdOf(groupKey(b));
+      const localRings = b.rings.map(ring =>
+        ring.map(([lng, lat]) => [(lng - where.lng) * scaleX, (lat - where.lat) * scaleY]));
+      if (localRings.some(ring => pointInRingXY(0, 0, ring))) insideGroup.add(gid);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const ring of localRings) {
+        for (const [px, py] of ring) {
+          if (px < minX) minX = px; if (px > maxX) maxX = px;
+          if (py < minY) minY = py; if (py > maxY) maxY = py;
+        }
+      }
+      const base = Number.isFinite(b.baseHeight) ? b.baseHeight : groundEstimate;
+      const top = Number.isFinite(b.topHeight) ? Math.max(b.topHeight, base + 1.5) : base + 12;
+      prisms.push({
+        rings: localRings, zb: base - eyeZ, zt: top - eyeZ,
+        minX, maxX, minY, maxY, bi, baseAbs: base, gid, anon: !!b.anonymous
+      });
+      for (const ring of localRings) {
+        for (let k = 0; k < ring.length - 1; k += 1) {
+          const [x1, y1] = ring[k], [x2, y2] = ring[k + 1];
+          const sx = x2 - x1, sy = y2 - y1;
+          if (sx * sx + sy * sy < 1e-6) continue;
+          if (Math.max(x1, x2) < -radius || Math.min(x1, x2) > radius ||
+            Math.max(y1, y2) < -radius || Math.min(y1, y2) > radius) continue;
+          rawSegs.push(x1, y1, sx, sy, x1 * sy - y1 * sx, bi);
+        }
+      }
+    }
+    // Uniform angular rays (~0.4 deg) so visible facade anchors are evenly spaced in bearing.
+    const angles = [];
+    for (let a = 0; a < 360; a += 0.4) angles.push((a * Math.PI) / 180);
+
+    const segData = new Float64Array(rawSegs);
+
+    // Per ray: find each block's nearest wall intersection tNear. Since tNear is the first
+    // boundary crossing of that block along the ray, the open segment (0, tNear) never enters
+    // that block's own footprint (assuming eye is outside it), so self-prism never occludes it.
+    const byGroupCands = Array.from({ length: groupList.length }, () => []);
+    const byBlockHits = Array.from({ length: blocks.length }, () => []);
+    const blockHitCount = new Int32Array(blocks.length);
+    // Facade rays that reach the group's front wall vs those a nearer building actually leaves
+    // open: an annotation needs at least a third of the front-facing wall open to itself. Sides and
+    // rear may hide behind neighbours - the name is read off the wall that faces the street anyway.
+    const frontCount = new Int32Array(blocks.length);
+    const openCount = new Int32Array(blocks.length);
+    const allCount = new Int32Array(blocks.length);
+    const allOpen = new Int32Array(blocks.length);
+    const rayBest = new Map();
+    const nPrisms = prisms.length;
+    const isAnchorBlocked3D = (x, y, zAnchor, selfBi, selfGid) => {
+      const minX0 = x < 0 ? x : 0, maxX0 = x > 0 ? x : 0;
+      const minY0 = y < 0 ? y : 0, maxY0 = y > 0 ? y : 0;
+      for (let i = 0; i < nPrisms; i += 1) {
+        if (i === selfBi) continue;
+        const p = prisms[i];
+        // LandsD splits many buildings into several overlapping footprint polygons. Those
+        // wings are the building itself, so they must never hide it - only a different
+        // building in front can block the annotation.
+        if (selfGid !== undefined && p.gid === selfGid) continue;
+        // A footprint that contains the eye cannot hide anything: LandsD generalises dense
+        // blocks into coarse polygons (York House is 8 vertices over 110 x 170 m) that swallow
+        // the pavement, and every sight line starting inside such a volume reads as blocked,
+        // which silently removes all annotations at those viewpoints.
+        if (insideGroup.has(p.gid)) continue;
+        if (minX0 > p.maxX || maxX0 < p.minX || minY0 > p.maxY || maxY0 < p.minY) continue;
+        if (segmentCrossesPrism(p, x, y, zAnchor, 0.0008, 0.985)) return true;
+      }
+      return false;
+    };
+
+    for (const ang of angles) {
+      const dx = Math.cos(ang), dy = Math.sin(ang);
+      rayBest.clear();
+      for (let p = 0; p < segData.length; p += 6) {
+        const denom = dx * segData[p + 3] - dy * segData[p + 2];
+        if (denom > -1e-12 && denom < 1e-12) continue;
+        const t = segData[p + 4] / denom;
+        if (t <= 0.25 || t >= radius) continue;
+        const u = (segData[p] * dy - segData[p + 1] * dx) / denom;
+        if (u < -1e-7 || u > 1 + 1e-7) continue;
+        const bi = segData[p + 5];
+        const prev = rayBest.get(bi);
+        if (prev === undefined || t < prev) rayBest.set(bi, t);
+      }
+      if (!rayBest.size) continue;
+      // Nearest hit of every building group along this ray: a group that is hit further away
+      // than its own front wing is standing behind that wing and is not directly visible.
+      const groupBestT = new Map();
+      for (const [bi, t] of rayBest) {
+        const g = prisms[bi].gid;
+        const cur = groupBestT.get(g);
+        if (cur === undefined || t < cur) groupBestT.set(g, t);
+      }
+      for (const [bi, tNear] of rayBest) {
+        // Subsample every 2nd ray (~0.8 deg angular spacing) per block to halve 3D tests.
+        const cnt = blockHitCount[bi]++;
+        if (cnt % 2 !== 0) continue;
+        const pr = prisms[bi];
+        if (pr.anon || insideGroup.has(pr.gid)) continue;
+        const frontT = groupBestT.get(pr.gid);
+        const isFront = !(frontT !== undefined && tNear > frontT + 0.75); // else hidden behind its own wing
+        allCount[bi] += 1;
+        if (isFront) frontCount[bi] += 1;
+        const x = tNear * dx, y = tNear * dy;
+        // Names are read off the facade at street level, and a card never sits above the eye:
+        // anything higher floats off the wall it belongs to and is drawn against open sky. So the
+        // anchor is the building's own BaseHeight when that lies below the horizon, the rise below
+        // is capped to the same line, and a block whose base stands above it is not readable here.
+        const topAbs = pr.zt + eyeZ;
+        const maxLvl = Math.min(eyeZ - 0.5, topAbs);
+        const baseLvl = Math.min(pr.baseAbs, maxLvl);
+        let anchorAbs = baseLvl < pr.baseAbs - 1e-9
+          || isAnchorBlocked3D(x, y, baseLvl - eyeZ, bi, pr.gid) ? null : baseLvl;
+        // Fallback: walk up from the base and keep the lowest level that is genuinely open.
+        // Requiring only the ground contact reads as invisible far too often - a single neighbouring
+        // block a metre from the eye, whose LandsD polygon spills over the pavement, eclipses every
+        // base behind it.
+        for (let f = 0.25; anchorAbs === null && f <= 1.0001; f += 0.25) {
+          const lvl = Math.min(maxLvl, pr.baseAbs + (maxLvl - pr.baseAbs) * f);
+          if (lvl < pr.baseAbs - 1e-9) break;
+          if (!isAnchorBlocked3D(x, y, lvl - eyeZ, bi, pr.gid)) { anchorAbs = lvl; break; }
+        }
+        if (anchorAbs === null) continue;
+        allOpen[bi] += 1;
+        if (!isFront) continue; // own-wing-hidden walls may still cast shadows, but never anchor
+        openCount[bi] += 1;
+        const rec = { x, y, ang, bi, baseAbs: pr.baseAbs, lvl: anchorAbs };
+        byGroupCands[pr.gid].push(rec);
+        byBlockHits[bi].push(rec);
+      }
+    }
+
+    // Widest contiguous angular run of 3D-unoccluded hits (allow up to 0.85 deg sampling gaps),
+    // cut at the largest circular angle gap first so bearings near +/-180 deg never split.
+    const widest3DRun = rawList => {
+      if (!rawList || rawList.length < 2) return null;
+      const sorted = rawList.slice().sort((a, b) => a.ang - b.ang);
+      let cut = 0, maxGap = -1;
+      for (let i = 0; i < sorted.length; i += 1) {
+        const nextAng = i + 1 < sorted.length ? sorted[i + 1].ang : sorted[0].ang + Math.PI * 2;
+        const g = nextAng - sorted[i].ang;
+        if (g > maxGap) { maxGap = g; cut = (i + 1) % sorted.length; }
+      }
+      const baseAng = sorted[cut].ang;
+      const list = [];
+      for (let i = 0; i < sorted.length; i += 1) {
+        const src = sorted[(cut + i) % sorted.length];
+        let a = src.ang < baseAng ? src.ang + Math.PI * 2 : src.ang;
+        list.push({ ref: src, ang: a });
+      }
+      let bestStart = 0, bestEnd = 0, bestSpan = -1, bestLen = 0;
+      let runStart = 0, prevAng = list[0].ang;
+      for (let i = 1; i <= list.length; i += 1) {
+        const curAng = i < list.length ? list[i].ang : Infinity;
+        if (i === list.length || curAng - prevAng >= 0.024) {
+          const len = i - runStart, span = list[i - 1].ang - list[runStart].ang;
+          if (span > bestSpan || (span === bestSpan && len > bestLen)) {
+            bestSpan = span; bestLen = len; bestStart = runStart; bestEnd = i - 1;
+          }
+          runStart = i;
+        }
+        if (i < list.length) prevAng = curAng;
+      }
+      if (bestLen < 2 || (bestSpan < 0.0045 && bestLen < 6)) return null;
+      return { start: bestStart, end: bestEnd, span: Math.max(0, bestSpan), len: bestLen, items: list };
+    };
+
+    const groupBis = Array.from({ length: groupList.length }, () => []);
+    for (let bi = 0; bi < prisms.length; bi += 1) groupBis[prisms[bi].gid].push(bi);
+
+    const visible = [];
+    for (let gid = 0; gid < groupList.length; gid += 1) {
+      if (insideGroup.has(gid) || groupList[gid].startsWith("anon:")) continue;
+      const run = widest3DRun(byGroupCands[gid]);
+      if (!run) continue; // blocked in 3D from this eye point -> remove annotation.
+      let front = 0, open = 0, allF = 0, allO = 0;
+      for (const bi of groupBis[gid]) {
+        front += frontCount[bi]; open += openCount[bi];
+        allF += allCount[bi]; allO += allOpen[bi];
+      }
+      const openFraction = front ? open / front : 0;
+      const wholeOpen = allF ? allO / allF : 0; // reported only: sides may hide, the front must not
+      if (openFraction < minFrontFraction) continue; // under a third of the front-facing wall is open
+
+      // Take the run's middle ray, but only among rays open at the lowest level: an anchor that
+      // sits on the street where its neighbours do keeps the card probe from falling on a
+      // facade band that adjacent rays cannot see.
+      let lowestLvl = Infinity;
+      for (let i = run.start; i <= run.end; i += 1) lowestLvl = Math.min(lowestLvl, run.items[i].ref.lvl);
+      const midIdx = Math.floor((run.start + run.end) / 2);
+      let pickIdx = midIdx;
+      if (run.items[midIdx].ref.lvl > lowestLvl + 1e-6) {
+        let bestDist = Infinity;
+        for (let i = run.start; i <= run.end; i += 1) {
+          if (run.items[i].ref.lvl > lowestLvl + 1e-6) continue;
+          const dd = Math.abs(i - midIdx);
+          if (dd < bestDist) { bestDist = dd; pickIdx = i; }
+        }
+      }
+      const mid = run.items[pickIdx].ref;
+      const anchorPrism = prisms[mid.bi];
+      const visLat = where.lat + mid.y / scaleY;
+      const visLng = where.lng + mid.x / scaleX;
+
+      // "Directly visible" means a real slice of facade, not a sliver through a narrow gap:
+      // the unoccluded wall must be wide enough to actually carry the label at that distance
+      // (a ~95 px wide label needs about 0.085 m of facade per metre of distance).
+      const visDistance = Math.hypot(mid.x, mid.y);
+      const minVisibleWidth = Math.max(2.2, 0.085 * visDistance);
+      if (run.span * visDistance < minVisibleWidth && run.len < 14) continue;
+
+      // The label card sits just above the anchor and is as wide as the annotation itself, so
+      // that area must be clear too - otherwise the annotation would float on a foreground
+      // building that hides it. Sizes follow the real card: ~95 px wide / ~38 px tall on a
+      // 1280 px wide, 60 deg horizontal field of view, so the card covers ~0.043 m of facade
+      // width and ~0.034 m of height per metre of distance.
+      const firstRef = run.items[run.start].ref;
+      const lastRef = run.items[run.end].ref;
+      let tx = lastRef.x - firstRef.x, ty = lastRef.y - firstRef.y;
+      const tl = Math.hypot(tx, ty);
+      if (tl < 1e-6) { tx = -mid.y; ty = mid.x; } else { tx /= tl; ty /= tl; }
+      const baseZ = mid.lvl - eyeZ;
+      const cardHalfWidth = Math.max(0.9, 0.05 * visDistance);
+      const cardHeight = Math.max(1.1, 0.042 * visDistance);
+      const probes = [[mid.x, mid.y, baseZ + cardHeight]];
+      for (const side of [cardHalfWidth, -cardHalfWidth]) {
+        const px = mid.x + tx * side, py = mid.y + ty * side;
+        if (anchorPrism.rings.some(ring => pointInRingXY(px, py, ring))) probes.push([px, py, baseZ]);
+      }
+      let covered = false;
+      for (const [px, py, pz] of probes) {
+        if (isAnchorBlocked3D(px, py, pz, mid.bi, gid)) { covered = true; break; }
+      }
+      if (covered) continue; // the annotation itself would be hidden -> do not show it
+
+      const gBis = groupBis[gid];
+      const groupBlocks = gBis.map(bi => blocks[bi]);
+      let bestBlock = groupBlocks[0];
+      for (let k = 1; k < groupBlocks.length; k += 1) {
+        if ((groupBlocks[k].topHeight ?? 0) > (bestBlock.topHeight ?? 0)) bestBlock = groupBlocks[k];
+      }
+      const blockShapes = gBis.filter(bi => byBlockHits[bi].length >= 3).map(bi => {
+        const gb = blocks[bi];
+        return {
+          rings: gb.rings,
+          baseHeight: gb.baseHeight,
+          topHeight: gb.topHeight,
+          distanceMeters: Number.isFinite(gb.distanceMeters) ? gb.distanceMeters : metresBetween(where.lat, where.lng, gb.lat, gb.lng),
+          centroidDistanceMeters: Number.isFinite(gb.centroidDistanceMeters) ? gb.centroidDistanceMeters : metresBetween(where.lat, where.lng, gb.lat, gb.lng)
+        };
+      });
+      blockShapes.sort((a, b) => (b.centroidDistanceMeters || 0) - (a.centroidDistanceMeters || 0));
+      visible.push({
+        ...bestBlock,
+        baseHeight: Number.isFinite(anchorPrism.baseAbs) ? anchorPrism.baseAbs : bestBlock.baseHeight,
+        blockShapes,
+        allBlockShapes: groupBlocks.map(gb => ({ rings: gb.rings, baseHeight: gb.baseHeight, topHeight: gb.topHeight })),
+        visiblePoint: { lat: visLat, lng: visLng },
+        visibleLevel: mid.lvl,
+        visibleBearing: bearing(where.lat, where.lng, visLat, visLng),
+        visibleSpanDeg: (run.span * 180) / Math.PI,
+        visibleFraction: openFraction,
+        blockedFraction: 1 - wholeOpen,
+        eyeHeightMpd: eyeZ
+      });
+    }
+    return visible;
+  }
+
+  // Shortest distance in metres from a point to cached polygon rings.
+  function ringsDistanceMetres(rings, lat, lng) {
+    if (!Array.isArray(rings) || !rings.length) return Infinity;
+    const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+    const scaleY = 111320;
+    let best = Infinity;
+    for (const ring of rings) {
+      if (!Array.isArray(ring) || ring.length < 3) continue;
+      if (pointInRing(lat, lng, ring)) return 0;
+      for (let i = 0; i < ring.length - 1; i += 1) {
+        const [ax, ay] = [(ring[i][0] - lng) * scaleX, (ring[i][1] - lat) * scaleY];
+        const [bx, by] = [(ring[i + 1][0] - lng) * scaleX, (ring[i + 1][1] - lat) * scaleY];
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+        best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+      }
+    }
+    return best;
+  }
+
+  /* Snap a viewpoint to the nearest node of a 200 m grid. The furthest a viewpoint can be from
+   * its node is 200 / sqrt(2) = 141.4 m, and 141.4 + 100 (label radius) = 241.4 m < 300 m cache
+   * tile radius, so one cached tile always covers the whole label circle of its cell. */
+  function buildingCacheGrid(lat, lng) {
+    const where = parseCoordinates(lat, lng);
+    const stepLat = BUILDING_CACHE_GRID_METERS / 111320;
+    const stepLng = BUILDING_CACHE_GRID_METERS / (111320 * Math.cos((where.lat * Math.PI) / 180));
+    const gy = Math.round(where.lat / stepLat);
+    const gx = Math.round(where.lng / stepLng);
+    return {
+      key: `${gx}|${gy}`,
+      lat: gy * stepLat,
+      lng: gx * stepLng,
+      radiusMeters: BUILDING_CACHE_TILE_RADIUS
+    };
+  }
+
+  /* Slice a cached pool of building blocks for one exact viewpoint: filter by polygon distance
+   * to this viewpoint, recompute bearing/distance, run line-of-sight visibility from here, and
+   * keep the tallest visible block per building name. Cached blocks are never mutated. */
+  function buildingsForViewpoint(cachedBlocks, origin, radiusMeters = BUILDING_LABEL_RADIUS, maxLabels = 40) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Math.min(600, Math.max(1, Number(radiusMeters) || BUILDING_LABEL_RADIUS));
+    if (!Array.isArray(cachedBlocks)) return [];
+    const local = [];
+    for (const b of cachedBlocks) {
+      const distanceMeters = ringsDistanceMetres(b.rings, where.lat, where.lng);
+      if (distanceMeters > radius) continue;
+      local.push({
+        ...b,
+        distanceMeters,
+        centroidDistanceMeters: metresBetween(where.lat, where.lng, b.lat, b.lng),
+        bearingFromPano: bearing(where.lat, where.lng, b.lat, b.lng)
+      });
+    }
+    const visible = filterVisibleBuildings(local, { ...where, eyeHeight: origin.eyeHeight, groundHeight: origin.groundHeight }, radius);
+    const byName = new Map();
+    for (const item of visible) {
+      const key = item.nameTC || item.nameEN.toUpperCase();
+      const prev = byName.get(key);
+      if (!prev || (item.topHeight ?? 0) > (prev.topHeight ?? 0)) byName.set(key, item);
+    }
+    return [...byName.values()].sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, maxLabels);
+  }
+
+  /* GeoJSON FeatureCollection -> visible building labels within radius metres of the viewpoint. */
+  function parseBuildings(data, origin, radiusMeters = BUILDING_LABEL_RADIUS, maxLabels = 40) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const blocks = parseBuildingBlocks(data, where, radiusMeters);
+    return buildingsForViewpoint(blocks, where, radiusMeters, maxLabels);
+  }
+
+  /* ---- LandsD RoadCentreLine WFS street names ---- */
+
+  function roadCentreUrl(lat, lng, radiusMeters = BUILDING_CACHE_TILE_RADIUS, count = 1500) {
+    const where = parseCoordinates(lat, lng);
+    const radius = Math.min(600, Math.max(20, Number(radiusMeters) || BUILDING_CACHE_TILE_RADIUS));
+    const dLat = radius / 111320;
+    const dLng = radius / (111320 * Math.cos((where.lat * Math.PI) / 180));
+    const lower = `${(where.lat - dLat).toFixed(6)} ${(where.lng - dLng).toFixed(6)}`;
+    const upper = `${(where.lat + dLat).toFixed(6)} ${(where.lng + dLng).toFixed(6)}`;
+    const filter = `<Filter><Intersects><PropertyName>SHAPE</PropertyName>` +
+      `<gml:Envelope srsName='EPSG:4326'><gml:lowerCorner>${lower}</gml:lowerCorner>` +
+      `<gml:upperCorner>${upper}</gml:upperCorner></gml:Envelope></Intersects></Filter>`;
+    const query = new URLSearchParams({
+      service: "wfs", request: "GetFeature", typenames: "RoadCentreLine",
+      outputFormat: "geojson", count: String(count), srsName: "EPSG:4326", filter
+    });
+    return `${WFS_ROAD_URL}?${query}`;
+  }
+
+  function titleCaseStreetEN(name) {
+    if (!name || name !== name.toUpperCase()) return name;
+    return name.toLowerCase().replace(/(^|[\s'(-])[a-z]/g, m => m.toUpperCase()).replace(/'S(?=\s|$)/g, "'s");
+  }
+
+  function geometryLines(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return [];
+    const lines = geometry.type === "MultiLineString" ? geometry.coordinates
+      : geometry.type === "LineString" ? [geometry.coordinates] : [];
+    return lines.filter(line => Array.isArray(line) && line.length >= 2);
+  }
+
+  // Parse WFS RoadCentreLine FeatureCollection into named polyline pieces (filtered spatially
+  // by the WFS envelope; per-viewpoint distance and deduplication run in roadsForViewpoint).
+  function parseRoadLines(data) {
+    if (!data || data.type !== "FeatureCollection" || !Array.isArray(data.features)) return [];
+    const out = [];
+    for (const feature of data.features) {
+      const p = feature?.properties || {};
+      const nameTC = typeof p.CHINESESTREETNAME === "string" ? p.CHINESESTREETNAME.trim() : "";
+      const rawEN = typeof p.ENGLISHSTREETNAME === "string" ? p.ENGLISHSTREETNAME.trim() : "";
+      if (!nameTC && !rawEN) continue;
+      const lines = geometryLines(feature.geometry).map(line =>
+        line.filter(pt => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1])).map(pt => [pt[0], pt[1]])
+      ).filter(line => line.length >= 2);
+      if (!lines.length) continue;
+      out.push({
+        id: String(p.STREETCENTRELINEID ?? p.OBJECTID ?? p.GmlID ?? out.length),
+        nameTC: nameTC || rawEN,
+        nameEN: titleCaseStreetEN(rawEN || nameTC),
+        lines
+      });
+    }
+    return out;
+  }
+
+  // Nearest point on a set of polylines to (lat, lng); returns { lat, lng, distanceMeters, dirX, dirY }.
+  function nearestOnLines(lines, lat, lng) {
+    const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+    const scaleY = 111320;
+    let best = null;
+    for (const line of lines) {
+      for (let i = 0; i < line.length - 1; i += 1) {
+        const ax = (line[i][0] - lng) * scaleX, ay = (line[i][1] - lat) * scaleY;
+        const bx = (line[i + 1][0] - lng) * scaleX, by = (line[i + 1][1] - lat) * scaleY;
+        const dx = bx - ax, dy = by - ay;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 > 1e-9 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+        const d = Math.hypot(ax + t * dx, ay + t * dy);
+        if (!best || d < best.distanceMeters) {
+          const len = Math.sqrt(len2) || 1;
+          best = { lat: lat + (ay + t * dy) / scaleY, lng: lng + (ax + t * dx) / scaleX, distanceMeters: d, dirX: dx / len, dirY: dy / len };
+        }
+      }
+    }
+    return best;
+  }
+
+  function pointSegmentDist(x, y, x0, y0, x1, y1) {
+    const dx = x1 - x0, dy = y1 - y0;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 1e-9 ? Math.max(0, Math.min(1, -(x0 * dx + y0 * dy) / len2)) : 0;
+    return Math.hypot(x0 + t * dx, y0 + t * dy);
+  }
+
+  /* Simple street label slicing: keep only street names whose centreline comes within 3 m of the
+   * viewpoint, with sampled points every ~8 m along those lines (tangent dir + bearing) so the
+   * page can place one label on an in-view, unoccluded stretch at road level. The road itself is
+   * never drawn or highlighted. */
+  function roadsForViewpoint(cachedRoads, origin, radiusMeters = ROAD_LABEL_RADIUS, maxLabels = ROAD_MAX_LABELS) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Math.min(400, Math.max(10, Number(radiusMeters) || ROAD_LABEL_RADIUS));
+    if (!Array.isArray(cachedRoads)) return [];
+    const scaleX = 111320 * Math.cos((where.lat * Math.PI) / 180);
+    const scaleY = 111320;
+    const byName = new Map();
+    for (const piece of cachedRoads) {
+      const key = piece.nameTC || piece.nameEN.toUpperCase();
+      if (!byName.has(key)) byName.set(key, { nameTC: piece.nameTC, nameEN: piece.nameEN, lines: [] });
+      for (const line of piece.lines) byName.get(key).lines.push(line);
+    }
+    const out = [];
+    for (const [key, g] of byName) {
+      const samples = [];
+      let minDist = Infinity;
+      for (const line of g.lines) {
+        for (let i = 0; i < line.length - 1; i += 1) {
+          const x0 = (line[i][0] - where.lng) * scaleX, y0 = (line[i][1] - where.lat) * scaleY;
+          const x1 = (line[i + 1][0] - where.lng) * scaleX, y1 = (line[i + 1][1] - where.lat) * scaleY;
+          const segLen = Math.hypot(x1 - x0, y1 - y0);
+          if (segLen < 0.05) continue;
+          const dMinSeg = pointSegmentDist(0, 0, x0, y0, x1, y1);
+          if (dMinSeg < minDist) minDist = dMinSeg;
+          const dirX = (x1 - x0) / segLen, dirY = (y1 - y0) / segLen;
+          const steps = Math.max(1, Math.ceil(segLen / 5));
+          for (let s = 0; s < steps; s += 1) {
+            const t = s / steps;
+            const px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+            const d = Math.hypot(px, py);
+            if (d < 5 || d > radius) continue;
+            const latP = where.lat + py / scaleY, lngP = where.lng + px / scaleX;
+            samples.push({
+              lat: latP, lng: lngP,
+              distanceMeters: d,
+              bearingFromPano: bearing(where.lat, where.lng, latP, lngP),
+              dirX, dirY
+            });
+          }
+        }
+      }
+      // The eye stands on the pavement, not on the centreline (Des Voeux Rd Central measures 14 m
+      // from its own centreline), so a street qualifies by having any stretch at all inside the
+      // label ring; the panel's frame placement and occlusion tests decide what gets painted.
+      if (!samples.length) continue;
+      out.push({
+        id: key,
+        nameTC: g.nameTC,
+        nameEN: g.nameEN,
+        distanceMeters: minDist,
+        samples
+      });
+    }
+    return out.sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, maxLabels);
+  }
+
+  /* All nearby building blocks (within radius metres) as 3D occlusion volumes, so the selected
+   * building's highlight is blocked by adjoining buildings' real heights and footprints. */
+  function occludersForViewpoint(cachedBlocks, origin, radiusMeters = 160) {
+    const where = parseCoordinates(origin.lat, origin.lng);
+    const radius = Number.isFinite(radiusMeters) ? radiusMeters : 160;
+    if (!Array.isArray(cachedBlocks)) return [];
+    const out = [];
+    for (const b of cachedBlocks) {
+      const distanceMeters = ringsDistanceMetres(b.rings, where.lat, where.lng);
+      if (distanceMeters > radius) continue;
+      out.push({
+        rings: b.rings,
+        baseHeight: Number.isFinite(b.baseHeight) ? b.baseHeight : null,
+        topHeight: Number.isFinite(b.topHeight) ? b.topHeight : null,
+        key: b.anonymous ? `anon:${b.id}` : (b.nameTC || String(b.nameEN || "").toUpperCase()),
+        distanceMeters
+      });
+    }
+    return out.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  }
+
+  const _occPrismCache = new WeakMap();
+  /* True when a nearby building's 3D volume (BaseHeight..TopHeight) blocks the line of sight from
+   * the eye (fromLat, fromLng, fromZ mPD) to target point (toLat, toLng, toZ mPD). Used so street
+   * labels on the blue road line never float over stretches hidden behind buildings. */
+  function occludersBlockPoint(occluders, fromLat, fromLng, fromZ, toLat, toLng, toZ, selfKey) {
+    if (!Array.isArray(occluders) || !occluders.length || !Number.isFinite(fromZ)) return false;
+    let entry = _occPrismCache.get(occluders);
+    const scaleX = 111320 * Math.cos((fromLat * Math.PI) / 180), scaleY = 111320;
+    if (!entry || entry.fromLat !== fromLat || entry.fromLng !== fromLng || entry.eyeZ !== fromZ) {
+      const prisms = [];
+      for (const o of occluders) {
+        if (!o || !Array.isArray(o.rings)) continue;
+        const base = Number.isFinite(o.baseHeight) ? o.baseHeight : fromZ - 2.5;
+        const top = Number.isFinite(o.topHeight) ? Math.max(o.topHeight, base + 1.5) : base + 12;
+        const rings = o.rings.map(r => r.map(([lng, lat]) => [(lng - fromLng) * scaleX, (lat - fromLat) * scaleY]));
+        // Same rule as the building annotations: a coarse footprint the eye stands inside is a
+        // generalisation artefact and must not shadow every street name in the view.
+        if (rings.some(ring => pointInRingXY(0, 0, ring))) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const ring of rings) {
+          for (const pt of ring) {
+            if (pt[0] < minX) minX = pt[0]; if (pt[0] > maxX) maxX = pt[0];
+            if (pt[1] < minY) minY = pt[1]; if (pt[1] > maxY) maxY = pt[1];
+          }
+        }
+        const v0 = o.rings[0]?.[0];
+        prisms.push({ rings, zb: base - fromZ, zt: top - fromZ, minX, maxX, minY, maxY,
+          key: o.key || "", sig: v0 ? `${v0[0].toFixed(6)},${v0[1].toFixed(6)}` : "" });
+      }
+      entry = { fromLat, fromLng, eyeZ: fromZ, prisms };
+      _occPrismCache.set(occluders, entry);
+    }
+    const x = (toLng - fromLng) * scaleX, y = (toLat - fromLat) * scaleY, z1 = toZ - fromZ;
+    for (const p of entry.prisms) {
+      // LandsD splits one building into several wings; none of them may hide its own card.
+      if (selfKey && p.key === selfKey) continue;
+      if (segmentCrossesPrism(p, x, y, z1, 0.0008, 0.99)) return true;
+    }
+    return false;
+  }
+
   const core = {
-    SEARCH_URL, BY_ID_URL, TILE_URL, THUMB_URL, errors,
+    SEARCH_URL, BY_ID_URL, TILE_URL, THUMB_URL, WFS_BUILDING_URL, WFS_ROAD_URL, errors,
+    BASEMAP_HOSTS, BASEMAP_PATH, LABEL_PATH, LABEL_LANGUAGES,
+    BASEMAP_TILE_SIZE, BASEMAP_MIN_ZOOM, BASEMAP_MAX_ZOOM, BASEMAP_ATTRIBUTION,
+    BUILDING_LABEL_RADIUS, BUILDING_CACHE_TILE_RADIUS, BUILDING_CACHE_GRID_METERS,
+    ROAD_LABEL_RADIUS, ROAD_MAX_LABELS, roadCentreUrl, parseRoadLines, roadsForViewpoint,
     Enum, toProtobufUrl, searchBody, byIdUrl, stripGuard,
     parseCoordinates, parseRadius, validatePanoId, normalizeHeading,
     parsePanoMessage, parseSearchResponse, parsePhotometaResponse,
     tilePlan, tileUrl, thumbnailUrl,
     compassAtColumn, columnForCompass, bearing, metresBetween, angleDifference,
-    neighbourForHeading, fileName
+    metresPerDegree, offsetByMetres, preciseMetres,
+    neighbourForHeading, fileName,
+    labelLanguage, basemapTileUrl, mercatorTile, mercatorMetresPerPixel,
+    basemapPlan, compassPoint, fovDegrees, metadataDocument,
+    buildingUrl, geometryCentroid, geometryDistanceMetres,
+    parseBuildingBlocks, filterVisibleBuildings, parseBuildings,
+    ringsDistanceMetres, buildingCacheGrid, buildingsForViewpoint, occludersForViewpoint,
+    occludersBlockPoint
   };
 
   root.SVCore = core;
@@ -391,10 +1446,37 @@
   let viewLoading = false;
   let pendingEnter = null;
   let lens;
+  let labelsHost;
+  let hl3dCanvas;
+  let hlState = null;
+  let roadEls = new Map();
+  let roadSignature = "";
+  let roadSorted = [];
+  let roadState = new Map();
+  // Street names are painted flat on the road, like Google Street View. They live in a small CSS
+  // 3D scene whose axes are east / south / up and whose units are 100 px per metre, so the
+  // browser's own perspective projection reproduces the lens foreshortening exactly.
+  const GROUND_SCALE = 100;
+  // Flat paint foreshortens by stand/distance, so a fixed metre size reads as a sliver beyond
+  // ~15 m. Size each run from its own distance instead: one character projects ~ROAD_CHAR_PX wide,
+  // and the glyph is stretched along the road-normal so the foreshortened result stays readable.
+  const ROAD_CHAR_PX = 62;
+  const ROAD_NEAR_M = 6;
+  const ROAD_FAR_M = 26;
+  let groundHost;
+  let groundScene;
+  let labelEls = new Map();
+  let labelSignature = "";
+  let labelSorted = [];
   let gl;
   let lensGL;
   let ballsHost;
   let look = null;
+  let lookTap = null;   // the look gesture that ended without turning the pano, i.e. a pointing click
+  let aimTimer = null;  // the pending aim, held back long enough to tell a single click from a double
+  let walkTarget = null; // the place we are trying to reach when Google has no imagery there
+  let walkHost = null;
+  let walkEl = null;
   let sweeping = false;
   let savedControls = null;
   let armed = false;
@@ -651,12 +1733,44 @@
   function ensureLens() {
     const target = viewer.scene.canvas;
     const host = target.parentElement;
-    if (lens && lens.parentElement === host && gl && !gl.isContextLost()) return;
+    if (lens && lens.parentElement === host && labelsHost?.parentElement === host && hl3dCanvas?.parentElement === host && groundHost?.parentElement === host && gl && !gl.isContextLost()) return;
     if (lens?.parentElement) lens.remove();
+    if (hl3dCanvas?.parentElement) hl3dCanvas.remove();
+    hlState = null;
+    if (groundHost?.parentElement) groundHost.remove();
     lens = document.createElement("canvas");
     lens.id = "svk-lens";
     lens.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;display:none;";
     host.insertBefore(lens, target.nextSibling);
+    labelsHost = document.createElement("div");
+    labelEls = new Map();
+    labelSignature = "";
+    labelsHost.id = "svk-labels";
+    labelsHost.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;display:none;overflow:hidden;";
+    labelsHost.addEventListener("click", event => {
+      event.stopPropagation();
+      const el = event.target.closest?.(".svk-bldg");
+      const id = el ? el.dataset.id : null;
+      setSelectedBuilding(id);
+      emit("view-select-building", { id });
+    });
+    host.insertBefore(labelsHost, lens.nextSibling);
+    hl3dCanvas = document.createElement("canvas");
+    hl3dCanvas.setAttribute("id", "svk-outline");
+    hl3dCanvas.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;display:none;";
+    host.insertBefore(hl3dCanvas, labelsHost);
+    roadEls = new Map();
+    roadSignature = "";
+    // The 3D ground scene: one container carries the lens perspective, one scene node carries
+    // the camera matrix, and every street name is a flat quad inside it.
+    groundHost = document.createElement("div");
+    groundHost.id = "svk-ground";
+    groundHost.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;display:none;overflow:hidden;";
+    groundScene = document.createElement("div");
+    groundScene.id = "svk-ground-scene";
+    groundScene.style.cssText = "position:absolute;left:50%;top:50%;width:0;height:0;transform-style:preserve-3d;";
+    groundHost.append(groundScene);
+    host.insertBefore(groundHost, labelsHost);
     gl = lens.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true })
       || lens.getContext("webgl", { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true });
     if (!gl) throw new Error("WebGL is unavailable for the 360 view.");
@@ -733,6 +1847,38 @@
     viewer.scene.requestRender();
   }
 
+  // The minimap fan follows the live camera heading and zoom. postRender can fire at 60 Hz,
+  // so only send a pose message when the view actually changed (or every 500 ms as a heartbeat).
+  let lastPose = null;
+  let lastPoseAt = 0;
+  function emitPose() {
+    if (!view?.entered || !viewer) return;
+    const now = performance.now();
+    const C = cesium();
+    const camera = viewer.camera;
+    const compass = core.normalizeHeading(C.Math.toDegrees(camera.heading));
+    const pitch = C.Math.toDegrees(camera.pitch);
+    const fov = Number.isFinite(camera.frustum?.fov) ? camera.frustum.fov : Math.PI / 3;
+    const aspect = (lens?.width || viewer.scene.canvas.width) / Math.max(1, lens?.height || viewer.scene.canvas.height);
+    const angles = core.fovDegrees(fov, aspect);
+    const zoom = view.zoom || 1;
+    const changed = !lastPose
+      || core.angleDifference(compass, lastPose.compass) > 0.25
+      || Math.abs(pitch - lastPose.pitch) > 0.25
+      || Math.abs(angles.horizontal - lastPose.horizontalFov) > 0.2
+      || Math.abs(zoom - lastPose.zoom) > 0.005
+      || now - lastPoseAt > 500;
+    if (!changed) return;
+    lastPose = { compass, pitch, horizontalFov: angles.horizontal, verticalFov: angles.vertical, zoom };
+    lastPoseAt = now;
+    emit("view-pose", {
+      compass, pitch, zoom,
+      horizontalFov: angles.horizontal,
+      verticalFov: angles.vertical,
+      fovRad: fov
+    });
+  }
+
   function paintLens() {
     if (!view || !view.entered || !gl || !lens || !view.texture || gl.isContextLost()) return;
     guardCamera();
@@ -756,6 +1902,738 @@
     gl.uniform1f(lensGL.pitchBias, ((view.alignPitch || 0) * Math.PI) / 180);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     placeBalls();
+    placeWalkPin();
+    updateGroundCamera();
+    placeRoadLabels();
+    placeLabels();
+    placeOutline();
+    emitPose();
+  }
+
+  /* ---- floating building centroid labels (LandsD WFS, within 20 m) ---- */
+
+  function setBuildings(message) {
+    if (!view) return;
+    view.buildings = Array.isArray(message.buildings) ? message.buildings : [];
+    view.occluders = Array.isArray(message.occluders) && message.occluders.length ? message.occluders : null;
+    view.buildingsEnabled = message.enabled !== false;
+    view.selectedBuildingId = message.selectedId || null;
+    // The visibility test ran with the eye anchored to the LandsD (mPD) datum; every height that
+    // meets a building prism or an occluder volume has to use that same eye, so carry the resolved
+    // value back and shift Cesium's ellipsoid samples by the difference.
+    const withEye = view.buildings.find(b => Number.isFinite(b.eyeHeightMpd));
+    view.eyeMpd = withEye ? withEye.eyeHeightMpd : null;
+    view.datumShift = Number.isFinite(view.eyeMpd) && Number.isFinite(view.height) ? view.eyeMpd - view.height : 0;
+    labelSorted = [...view.buildings].sort((a, c) => (a.distanceMeters || 0) - (c.distanceMeters || 0));
+    if (!labelsHost || !labelsHost.parentElement) return;
+    const sig = view.buildings.map(b => b.id).join(",");
+    // Rebuild DOM only when the visible building set changes; pose updates reuse existing nodes.
+    if (sig !== labelSignature || labelsHost.childElementCount !== view.buildings.length) {
+      labelSignature = sig;
+      labelEls = new Map();
+      labelsHost.textContent = "";
+      for (const b of view.buildings) {
+        const el = document.createElement("div");
+        el.className = "svk-bldg";
+        el.dataset.id = b.id;
+        const dot = document.createElement("span");
+        dot.className = "svk-bldg-dot";
+        const card = document.createElement("div");
+        card.className = "svk-bldg-card";
+        const tc = document.createElement("div");
+        tc.className = "svk-bldg-tc";
+        tc.textContent = b.nameTC;
+        const en = document.createElement("div");
+        en.className = "svk-bldg-en";
+        en.textContent = b.nameEN;
+        card.append(tc, en);
+        el.append(dot, card);
+        labelsHost.append(el);
+        labelEls.set(b.id, el);
+      }
+    }
+    for (const b of view.buildings) {
+      const el = labelEls.get(b.id);
+      if (!el) continue;
+      const detail = [
+        `${b.nameTC} / ${b.nameEN}`,
+        `${b.distanceMeters.toFixed(1)} m from viewpoint`,
+        Number.isFinite(b.topHeight) ? `${b.topHeight} m tall` : null,
+        Number.isFinite(b.storeys) ? `${b.storeys} storeys` : null
+      ].filter(Boolean).join(" · ");
+      if (el.title !== detail) el.title = detail;
+    }
+    setSelectedBuilding(view.selectedBuildingId);
+    placeLabels();
+    placeOutline();
+  }
+
+  function setSelectedBuilding(id) {
+    if (!view) return;
+    view.selectedBuildingId = id || null;
+    if (labelsHost) {
+      for (const el of labelsHost.children) {
+        el.classList.toggle("selected", el.dataset.id === view.selectedBuildingId);
+      }
+    }
+    placeOutline();
+  }
+
+  /* ---- selected-building 3D polygon outline on the pano image ---- */
+
+  /* Eye elevation and terrain samples in the LandsD datum that building BaseHeight/TopHeight use.
+   * Without a resolved eye these degrade to Cesium's own numbers, as before. */
+  function datumShift() {
+    return Number.isFinite(view?.datumShift) ? view.datumShift : 0;
+  }
+
+  function eyeLevel() {
+    return (Number.isFinite(view?.height) ? view.height : 0) + datumShift();
+  }
+
+  function toCameraSpace(dx, dy, dz, basis) {
+    const dot = v => v[0] * dx + v[1] * dy + v[2] * dz;
+    return [dot(basis.right), dot(basis.up), dot(basis.fwd)];
+  }
+
+  // Clip a 3D segment in camera space against the near plane cz >= near (no wrap-around).
+  function clipSegNear(a, b, near) {
+    if (a[2] < near && b[2] < near) return null;
+    if (a[2] >= near && b[2] >= near) return [a, b];
+    const t = (near - a[2]) / (b[2] - a[2]);
+    const m = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), near];
+    return a[2] < near ? [m, b] : [a, m];
+  }
+
+  function clipPolyNear(pts, near) {
+    const out = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const aIn = a[2] >= near, bIn = b[2] >= near;
+      if (aIn) out.push(a);
+      if (aIn !== bIn) {
+        const t = (near - a[2]) / (b[2] - a[2]);
+        out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), near]);
+      }
+    }
+    return out.length >= 3 ? out : [];
+  }
+
+  // Offset a closed metric polygon ring outward by `offset` metres (miter corners clamped so
+  // sharp angles never shoot long spikes). Winding sign determines which side is outside.
+  function bufferRingMetric(pts, offset) {
+    const n = pts.length;
+    if (n < 3) return pts;
+    let area2 = 0;
+    for (let i = 0; i < n; i += 1) {
+      const a = pts[i], b = pts[(i + 1) % n];
+      area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    const sign = area2 >= 0 ? 1 : -1;
+    const normals = [];
+    for (let i = 0; i < n; i += 1) {
+      const a = pts[i], b = pts[(i + 1) % n];
+      const dx = b[0] - a[0], dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy) || 1;
+      normals.push([(sign * dy) / len, (-sign * dx) / len]);
+    }
+    const out = [];
+    for (let i = 0; i < n; i += 1) {
+      const prev = normals[(i - 1 + n) % n], cur = normals[i];
+      let mx = prev[0] + cur[0], my = prev[1] + cur[1];
+      const ml = Math.hypot(mx, my);
+      if (ml < 1e-6) { mx = cur[0]; my = cur[1]; } else { mx /= ml; my /= ml; }
+      const cosHalf = mx * cur[0] + my * cur[1];
+      const scale = 1 / Math.max(0.45, cosHalf);
+      out.push([pts[i][0] + mx * offset * scale, pts[i][1] + my * offset * scale]);
+    }
+    return out;
+  }
+
+  /* ---- Selected building highlight on the pano (WebGL 3D prisms with depth occlusion) ----
+   * Pass 1 renders every nearby building block's real 3D volume into the depth buffer with color
+   * writes off. Pass 2 draws only the clicked building's buffered prisms at uniform 35% red with
+   * depth testing, so adjoining buildings' actual heights and footprints block occluded parts. */
+
+  const HIGHLIGHT_BUFFER_M = 2;
+  const HL_ALPHA = 0.35;
+  const HL_VERT = [
+    "attribute vec3 aPos;",
+    "uniform vec3 uRight, uUp, uFwd;",
+    "uniform vec2 uTanHalf;",
+    "void main() {",
+    "  float cx = dot(aPos, uRight);",
+    "  float cy = dot(aPos, uUp);",
+    "  float cz = dot(aPos, uFwd);",
+    "  const float n = 0.5, f = 2000.0;",
+    "  float zClip = ((f + n) / (f - n)) * cz - (2.0 * f * n) / (f - n);",
+    "  gl_Position = vec4(cx / uTanHalf.x, cy / uTanHalf.y, zClip, cz);",
+    "}"
+  ].join("\n");
+  const HL_FRAG = "precision mediump float; uniform vec4 uColor; void main() { gl_FragColor = uColor; }";
+
+  function initHlGL() {
+    if (hlState && hlState.ctxCanvas === hl3dCanvas && hlState.gl && !hlState.gl.isContextLost()) return hlState;
+    if (!hl3dCanvas) return null;
+    const g = hl3dCanvas.getContext("webgl", {
+      alpha: true, premultipliedAlpha: true, depth: true, antialias: true, preserveDrawingBuffer: true
+    });
+    if (!g) return null;
+    const compile = (type, src) => {
+      const sh = g.createShader(type);
+      g.shaderSource(sh, src);
+      g.compileShader(sh);
+      if (!g.getShaderParameter(sh, g.COMPILE_STATUS)) throw new Error(g.getShaderInfoLog(sh) || "Highlight shader failed.");
+      return sh;
+    };
+    const prog = g.createProgram();
+    g.attachShader(prog, compile(g.VERTEX_SHADER, HL_VERT));
+    g.attachShader(prog, compile(g.FRAGMENT_SHADER, HL_FRAG));
+    g.linkProgram(prog);
+    if (!g.getProgramParameter(prog, g.LINK_STATUS)) throw new Error(g.getProgramInfoLog(prog) || "Highlight link failed.");
+    hlState = {
+      ctxCanvas: hl3dCanvas,
+      gl: g,
+      prog,
+      loc: {
+        aPos: g.getAttribLocation(prog, "aPos"),
+        uRight: g.getUniformLocation(prog, "uRight"),
+        uUp: g.getUniformLocation(prog, "uUp"),
+        uFwd: g.getUniformLocation(prog, "uFwd"),
+        uTanHalf: g.getUniformLocation(prog, "uTanHalf"),
+        uColor: g.getUniformLocation(prog, "uColor")
+      },
+      occBuf: g.createBuffer(),
+      hlBuf: g.createBuffer(),
+      occVerts: 0,
+      hlVerts: 0,
+      occSrc: undefined,
+      hlSrc: undefined,
+      eyeKey: ""
+    };
+    return hlState;
+  }
+
+  // Build closed prism triangle soup in local metric coordinates (east, north, dz from eye).
+  // bufferM > 0 buffers footprint rings outward; bufferM = 0 uses exact footprint polygons.
+  function buildPrismVerts(shapesList, bufferM, scaleX, eyeZ, fallbackBase) {
+    const out = [];
+    const tri = (a, b, c) => { out.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]); };
+    for (const shape of shapesList) {
+      if (!shape || !Array.isArray(shape.rings)) continue;
+      const base = Number.isFinite(shape.baseHeight) ? shape.baseHeight : fallbackBase;
+      const topRaw = shape.topHeight;
+      const top = Number.isFinite(topRaw) ? Math.max(topRaw, base + 2) : base + 12;
+      for (const rawRing of shape.rings) {
+        if (!Array.isArray(rawRing) || rawRing.length < 4) continue;
+        const closed = rawRing[0][0] === rawRing[rawRing.length - 1][0] &&
+          rawRing[0][1] === rawRing[rawRing.length - 1][1];
+        let ring = closed ? rawRing.slice(0, -1) : rawRing.slice();
+        if (ring.length > 140) {
+          const stride = ring.length / 120;
+          ring = ring.filter((_, i) => i % stride < 1);
+        }
+        const metric = ring.map(([lng, lat]) => [(lng - view.lng) * scaleX, (lat - view.lat) * 111320]);
+        if (metric.length < 3) continue;
+        const pts = bufferM > 0 ? bufferRingMetric(metric, bufferM) : metric;
+        const n = pts.length;
+        const zb = base - eyeZ, zt = top - eyeZ;
+        let mx = 0, my = 0;
+        for (const p of pts) { mx += p[0]; my += p[1]; }
+        mx /= n; my /= n;
+        const cBot = [mx, my, zb], cTop = [mx, my, zt];
+        for (let i = 0; i < n; i += 1) {
+          const j = (i + 1) % n;
+          const b0 = [pts[i][0], pts[i][1], zb], b1 = [pts[j][0], pts[j][1], zb];
+          const t0 = [pts[i][0], pts[i][1], zt], t1 = [pts[j][0], pts[j][1], zt];
+          tri(b0, b1, t1); tri(b0, t1, t0);
+          tri(cBot, b1, b0);
+          tri(cTop, t0, t1);
+        }
+      }
+    }
+    return new Float32Array(out);
+  }
+
+  function uploadMesh(st, buf, verts) {
+    const g = st.gl;
+    g.bindBuffer(g.ARRAY_BUFFER, buf);
+    g.bufferData(g.ARRAY_BUFFER, verts, g.DYNAMIC_DRAW);
+    return verts.length / 3;
+  }
+
+  // Selected building highlight only (35% red 3D prisms with depth occlusion from adjoining
+  // buildings). Streets are never highlighted or drawn as lines on the pano.
+  function placeOutline() {
+    if (!hl3dCanvas) return;
+    const hide = () => { if (hl3dCanvas.style.display !== "none") hl3dCanvas.style.display = "none"; };
+    if (!view?.entered || !view.buildingsEnabled || !view.selectedBuildingId || !viewer || !lens) {
+      hide();
+      return;
+    }
+    const selected = (view.buildings || []).find(item => item.id === view.selectedBuildingId);
+    if (!selected) { hide(); return; }
+    const st = initHlGL();
+    if (!st || st.gl.isContextLost()) { hide(); return; }
+    const g = st.gl;
+    if (lens.width !== hl3dCanvas.width || lens.height !== hl3dCanvas.height) {
+      hl3dCanvas.width = lens.width;
+      hl3dCanvas.height = lens.height;
+    }
+    if (!hl3dCanvas.width || !hl3dCanvas.height) { hide(); return; }
+
+    const scaleX = 111320 * Math.cos((view.lat * Math.PI) / 180);
+    const eyeKey = `${view.lat.toFixed(7)}|${view.lng.toFixed(7)}|${eyeLevel().toFixed(2)}`;
+    const fallbackBase = Number.isFinite(view.ground) ? view.ground + datumShift() : 0;
+    const occSrc = (Array.isArray(view.occluders) && view.occluders.length)
+      ? view.occluders
+      : (view.buildings || []).flatMap(b => b.blockShapes || []);
+    if (st.occSrc !== occSrc || st.eyeKey !== eyeKey) {
+      st.occVerts = uploadMesh(st, st.occBuf, buildPrismVerts(occSrc, 0, scaleX, eyeLevel(), fallbackBase));
+      st.occSrc = occSrc;
+    }
+    if (st.hlSrc !== selected || st.eyeKey !== eyeKey) {
+      const shapes = (Array.isArray(selected.allBlockShapes) && selected.allBlockShapes.length) ? selected.allBlockShapes
+        : (Array.isArray(selected.blockShapes) && selected.blockShapes.length) ? selected.blockShapes
+        : [{ rings: selected.rings, baseHeight: selected.baseHeight, topHeight: selected.topHeight }];
+      st.hlVerts = uploadMesh(st, st.hlBuf, buildPrismVerts(shapes, HIGHLIGHT_BUFFER_M, scaleX, eyeLevel(), fallbackBase));
+      st.hlSrc = selected;
+    }
+    st.eyeKey = eyeKey;
+    if (!st.hlVerts) { hide(); return; }
+
+    const h = viewer.camera.heading, p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const [tanH, tanV] = lensTan(fov, hl3dCanvas.width / hl3dCanvas.height);
+
+    g.viewport(0, 0, hl3dCanvas.width, hl3dCanvas.height);
+    g.colorMask(true, true, true, true);
+    g.depthMask(true);
+    g.clearColor(0, 0, 0, 0);
+    g.clearDepth(1);
+    g.clear(g.COLOR_BUFFER_BIT | g.DEPTH_BUFFER_BIT);
+    g.enable(g.DEPTH_TEST);
+    g.disable(g.CULL_FACE);
+    g.disable(g.BLEND);
+    g.useProgram(st.prog);
+    g.uniform3f(st.loc.uRight, ch, -sh, 0);
+    g.uniform3f(st.loc.uUp, -sh * sp, -ch * sp, cp);
+    g.uniform3f(st.loc.uFwd, sh * cp, ch * cp, sp);
+    g.uniform2f(st.loc.uTanHalf, tanH, tanV);
+    g.enableVertexAttribArray(st.loc.aPos);
+
+    if (st.occVerts) {
+      g.colorMask(false, false, false, false);
+      g.depthFunc(g.LESS);
+      g.bindBuffer(g.ARRAY_BUFFER, st.occBuf);
+      g.vertexAttribPointer(st.loc.aPos, 3, g.FLOAT, false, 0, 0);
+      g.drawArrays(g.TRIANGLES, 0, st.occVerts);
+    }
+
+    g.colorMask(true, true, true, true);
+    g.depthFunc(g.LEQUAL);
+    g.enable(g.POLYGON_OFFSET_FILL);
+    g.polygonOffset(-4, -8);
+    g.bindBuffer(g.ARRAY_BUFFER, st.hlBuf);
+    g.vertexAttribPointer(st.loc.aPos, 3, g.FLOAT, false, 0, 0);
+    g.uniform4f(st.loc.uColor, (217 / 255) * HL_ALPHA, (48 / 255) * HL_ALPHA, (37 / 255) * HL_ALPHA, HL_ALPHA);
+    g.drawArrays(g.TRIANGLES, 0, st.hlVerts);
+    g.disable(g.POLYGON_OFFSET_FILL);
+    g.depthFunc(g.LESS);
+
+    if (hl3dCanvas.style.display !== "block") hl3dCanvas.style.display = "block";
+  }
+
+  /* ---- street name labels only (LandsD RoadCentreLine WFS, 35% opacity, smaller, no road line) ---- */
+
+  function setRoads(message) {
+    view.roads = Array.isArray(message.roads) ? message.roads : [];
+    view.roadsEnabled = message.enabled !== false;
+    roadSorted = [...view.roads].sort((a, b) => (a.distanceMeters || 0) - (b.distanceMeters || 0));
+    if (!groundScene || !groundScene.parentElement) return;
+    const sig = view.roads.map(r => r.id).join(",");
+    if (sig !== roadSignature || groundScene.childElementCount !== view.roads.length) {
+      roadSignature = sig;
+      roadEls = new Map();
+      groundScene.textContent = "";
+      for (const r of view.roads) {
+        const el = document.createElement("div");
+        el.className = "svk-road";
+        el.dataset.id = r.id;
+        const tc = document.createElement("div");
+        tc.className = "svk-road-tc";
+        tc.textContent = r.nameTC;
+        const en = document.createElement("div");
+        en.className = "svk-road-en";
+        en.textContent = r.nameEN;
+        el.append(tc, en);
+        groundScene.append(el);
+        roadEls.set(r.id, el);
+      }
+    }
+    placeRoadLabels();
+  }
+
+  // Street surface elevation at a road point, in the eye's datum: the pano's own ground plus the
+  // relative terrain slope from the viewpoint. Globe heights are ellipsoidal while the eye bridge
+  // is mPD, so only their difference from the viewpoint's globe height is datum-free.
+  function roadSurfaceLevel(lat, lng) {
+    const shift = datumShift();
+    const fallback = Number.isFinite(view.ground) ? view.ground + shift : (eyeLevel() - 2.5);
+    try {
+      const C = cesium();
+      const globe = viewer.scene?.globe;
+      if (globe && typeof globe.getHeight === "function" && C.Cartographic) {
+        const at = (la, ln) => {
+          const cart = C.Cartographic.fromDegrees ? C.Cartographic.fromDegrees(ln, la)
+            : { longitude: C.Math.toRadians(ln), latitude: C.Math.toRadians(la) };
+          return globe.getHeight(cart);
+        };
+        const h = at(lat, lng), h0 = at(view.lat, view.lng);
+        if (Number.isFinite(h) && Number.isFinite(h0) && Math.abs(h - h0) < 40) return fallback + (h - h0);
+      }
+    } catch {
+      /* terrain height unavailable */
+    }
+    return fallback;
+  }
+
+  const roadLevelCache = new Map();
+  function roadSurfaceLevelCached(lat, lng) {
+    const key = `${view.lat.toFixed(5)}|${view.lng.toFixed(5)}|${lat.toFixed(5)}|${lng.toFixed(5)}`;
+    if (roadLevelCache.has(key)) return roadLevelCache.get(key);
+    const level = roadSurfaceLevel(lat, lng);
+    roadLevelCache.set(key, level);
+    if (roadLevelCache.size > 2000) roadLevelCache.clear();
+    return level;
+  }
+
+  /* Street names painted on the road, the way Google Street View does it: the name lies flat on
+   * the tarmac, its baseline runs along the street, and it reads away from the driver.
+   *
+   * The name is a DOM element inside a CSS 3D scene. The scene's axes are east / south / up and
+   * its units are 100 px per metre; a single matrix3d on the scene node carries the same camera
+   * basis the lens shader uses, so the browser's perspective projection reproduces the pano's
+   * foreshortening exactly (the ground plane, the pitch and the zoom all fall out for free). */
+
+  // The camera matrix for the 3D scene, in scene axes (east, south, up). Same basis as the lens
+  // shader, transposed into CSS's column-major matrix3d; the perspective distance is the lens'
+  // own focal length, so the scene projects exactly like the pano.
+  function updateGroundCamera() {
+    if (!groundScene || !viewer || !lens?.clientWidth) return;
+    const h = viewer.camera.heading, p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const w = lens.clientWidth, ht = lens.clientHeight;
+    const [tanH] = lensTan(fov, w / Math.max(1, ht));
+    const P = w / (2 * tanH);
+    groundHost.style.perspective = `${P.toFixed(2)}px`;
+    const m = [
+      ch, sh * sp, -sh * cp, 0,
+      sh, -ch * sp, ch * cp, 0,
+      0, -cp, -sp, 0,
+      0, 0, 0, 1
+    ];
+    groundScene.style.transform = `translateZ(${P.toFixed(2)}px) matrix3d(${m.map(v => (Math.abs(v) < 1e-9 ? 0 : v).toFixed(6)).join(",")})`;
+  }
+
+  function placeRoadLabels() {
+    if (!groundScene) return;
+    const hideAll = () => {
+      if (groundHost.style.display !== "none") groundHost.style.display = "none";
+      for (const el of roadEls.values()) if (el.style.display !== "none") el.style.display = "none";
+      roadState.clear();
+    };
+    if (!view?.entered || !view.roadsEnabled || !roadSorted.length || !viewer || !lens?.clientWidth) {
+      hideAll();
+      return;
+    }
+    const h = viewer.camera.heading, p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
+    const fwd = [sh * cp, ch * cp, sp], right = [ch, -sh, 0], up = [-sh * sp, -ch * sp, cp];
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const w = lens.clientWidth, ht = lens.clientHeight;
+    const [tanH, tanV] = lensTan(fov, w / Math.max(1, ht));
+    const headingDeg = core.normalizeHeading(cesium().Math.toDegrees(h));
+    const halfFov = core.fovDegrees(fov, w / Math.max(1, ht)).horizontal / 2;
+    const scaleX = 111320 * Math.cos((view.lat * Math.PI) / 180);
+    const scaleY = 111320;
+    const proj = (dx, dy, dz) => {
+      const z = fwd[0] * dx + fwd[1] * dy + fwd[2] * dz;
+      if (z <= 1.5) return null;
+      const nx = (right[0] * dx + right[1] * dy + right[2] * dz) / (z * tanH);
+      const ny = (up[0] * dx + up[1] * dy + up[2] * dz) / (z * tanV);
+      return [((nx + 1) / 2) * w, ((1 - ny) / 2) * ht, z];
+    };
+
+    // The camera matrix for the 3D scene follows the lens every frame.
+    updateGroundCamera();
+
+    // Existing building label cards so street names never overlap them.
+    const bldgBoxes = visibleLabels().map(({ b, sx, sy }) => ({
+      x: sx, y: sy - 26,
+      w: Math.max(110, Math.min(190, (b.nameTC.length + b.nameEN.length) * 4.5))
+    }));
+    const placedChars = [];
+    let painted = 0;
+    const shown = new Set();
+    roadState.clear();
+
+    for (const r of roadSorted) {
+      if (!Array.isArray(r.samples) || !r.samples.length || painted >= 4) continue;
+      const el = roadEls.get(r.id);
+      if (!el) continue;
+      const cands = [];
+      for (const s of r.samples) {
+        if (s.distanceMeters < ROAD_NEAR_M || s.distanceMeters > ROAD_FAR_M) continue;
+        if (core.angleDifference(s.bearingFromPano, headingDeg) > Math.max(4, halfFov - 5)) continue;
+        const sdx = (s.lng - view.lng) * scaleX, sdy = (s.lat - view.lat) * scaleY;
+        const slevel = roadSurfaceLevelCached(s.lat, s.lng);
+        const spt = proj(sdx, sdy, slevel - eyeLevel());
+        if (!spt) continue;
+        // Near stretch in the lower part of the frame: flat paint only reads at close range.
+        const rel = spt[1] / ht;
+        if (rel < 0.35 || rel > 0.96) continue;
+        const score = Math.abs(s.distanceMeters - 11) + Math.abs(rel - 0.72) * 60;
+        cands.push({ s, score });
+      }
+      cands.sort((a, b) => a.score - b.score);
+
+      for (let ci = 0; ci < cands.length && ci < 12; ci += 1) {
+        const s = cands[ci].s;
+        const level = roadSurfaceLevelCached(s.lat, s.lng);
+        // Skip road stretches hidden behind a nearby building's 3D volume.
+        if (view.occluders && core.occludersBlockPoint(view.occluders, view.lat, view.lng, eyeLevel(), s.lat, s.lng, level)) continue;
+        const dz = level - eyeLevel();
+        const dx = (s.lng - view.lng) * scaleX, dy = (s.lat - view.lat) * scaleY;
+        const pt = proj(dx, dy, dz);
+        if (!pt) continue;
+        const [sx, sy] = pt;
+        if (sx / w < 0.04 || sx / w > 0.96 || sy / ht < 0.3 || sy / ht > 0.96) continue;
+
+        // Reading direction: along the street, pointing away from the camera when the street
+        // runs with the view, otherwise left to right across it.
+        let dirE = Number.isFinite(s.dirX) ? s.dirX : 0;
+        let dirN = Number.isFinite(s.dirY) ? s.dirY : 0;
+        const len = Math.hypot(dirE, dirN);
+        if (len < 1e-6) continue;
+        dirE /= len; dirN /= len;
+        const dotF = dirE * sh * cp + dirN * ch * cp;
+        const dotR = dirE * ch - dirN * sh;
+        const along = Math.abs(dotF) >= Math.abs(dotR);
+        const sign = along ? (dotF >= 0 ? 1 : -1) : (dotR >= 0 ? 1 : -1);
+        const rE = dirE * sign, rN = dirN * sign;
+
+        // Glyph size from this run's own distance: ~ROAD_CHAR_PX projected width per character,
+        // stretched across the run so foreshortening leaves a readable cap height.
+        const P = w / (2 * tanH);
+        const hw = Math.min(5, Math.max(0.75, (ROAD_CHAR_PX * s.distanceMeters) / P));
+        const stretch = Math.min(1.8, Math.max(1, s.distanceMeters / 14));
+        const hv = hw * stretch;
+        const step = hw * 1.25;
+        const runLen = Math.max(0, r.nameTC.length - 1) * step;
+        // Along-view runs recede into the distance: start at the near sample so the first
+        // character is the readable one. Across-view runs centre on it at a common depth.
+        const cx = dx + (along ? rE * runLen / 2 : 0);
+        const cy = dy + (along ? rN * runLen / 2 : 0);
+        // The whole run has to be clear of buildings, not just its middle.
+        let blocked = false;
+        for (const t of [-runLen / 2, 0, runLen / 2]) {
+          const tx = cx + rE * t, ty = cy + rN * t;
+          const tLat = view.lat + ty / scaleY, tLng = view.lng + tx / scaleX;
+          if (view.occluders && core.occludersBlockPoint(view.occluders, view.lat, view.lng, eyeLevel(), tLat, tLng, level)) { blocked = true; break; }
+        }
+        if (blocked) continue;
+
+        // Angle in the ground plane: scene x is east, scene y is south.
+        const theta = (Math.atan2(-rN, rE) * 180) / Math.PI;
+        const X = cx * GROUND_SCALE;
+        const Y = -cy * GROUND_SCALE;
+        const Z = dz * GROUND_SCALE;
+        const tf = `translate3d(${X.toFixed(1)}px, ${Y.toFixed(1)}px, ${Z.toFixed(1)}px) rotateZ(${theta.toFixed(2)}deg) translate(-50%, -50%)`;
+
+        // Screen box of every painted character, English line included, so no two street names -
+        // and no street name and a building card - can ever share a pixel. Latin characters are
+        // boxed at the full CJK width, which over-estimates and therefore stays clear.
+        const boxesFor = (metres, off) => {
+          const chars = [...(off === 0 ? r.nameTC : r.nameEN)];
+          const runStep = metres * 1.25;
+          const rl = Math.max(0, chars.length - 1) * runStep;
+          const out = [];
+          for (let i = 0; i < chars.length; i += 1) {
+            const t = -rl / 2 + (i + 0.5) * runStep;
+            const p = proj(cx + rE * t + rN * off, cy + rN * t - rE * off, dz);
+            if (!p) return null;
+            const dd = Math.max(1, p[2]);
+            out.push({ x: p[0], y: p[1], w: (P * metres) / dd,
+              h: Math.max(8, (P * metres * stretch * Math.max(1, -dz)) / (dd * dd)) });
+          }
+          return out;
+        };
+        const tcBoxes = boxesFor(hw, 0);
+        const enBoxes = boxesFor(hw * 0.52, hv * 0.5 + hw * 0.45);
+        if (!tcBoxes || !enBoxes) continue;
+        const boxes = tcBoxes.concat(enBoxes);
+        if (boxes.some(b => b.x / w < 0.01 || b.x / w > 0.99 || b.y / ht < 0.05 || b.y / ht > 0.99)) continue;
+        if (boxes.some(b => placedChars.some(o => Math.abs(o.x - b.x) < (o.w + b.w) / 2 + 2 &&
+          Math.abs(o.y - b.y) < (o.h + b.h) / 2 + 2))) continue;
+        if (boxes.some(b => bldgBoxes.some(o => Math.abs(o.x - b.x) < (o.w + b.w) / 2 &&
+          Math.abs(o.y - b.y) < (34 + b.h) / 2))) continue;
+
+        placedChars.push(...boxes);
+        painted += 1;
+        shown.add(r.id);
+        if (el.style.display !== "block") el.style.display = "block";
+        if (el._tf !== tf) {
+          el.style.transform = tf;
+          el._tf = tf;
+        }
+        const tcEl = el.firstChild, enEl = el.lastChild;
+        const fs = hw * GROUND_SCALE, ls = fs * 0.25;
+        tcEl.style.fontSize = `${fs.toFixed(1)}px`;
+        tcEl.style.letterSpacing = `${ls.toFixed(1)}px`;
+        tcEl.style.transform = `translate(calc(-50% - ${(ls / 2).toFixed(1)}px), -50%) scaleY(${stretch.toFixed(3)})`;
+        enEl.style.fontSize = `${(fs * 0.52).toFixed(1)}px`;
+        enEl.style.letterSpacing = `${(fs * 0.06).toFixed(1)}px`;
+        enEl.style.transform = `translate(-50%, calc(-50% + ${((hv * 0.5 + hw * 0.45) * GROUND_SCALE).toFixed(1)}px)) scaleY(${stretch.toFixed(3)})`;
+        roadState.set(r.id, {
+          id: r.id, nameTC: r.nameTC, nameEN: r.nameEN,
+          x: cx, y: cy, z: dz, rE, rN, level, hw, hv, stretch, step, runLen
+        });
+        break; // at most one label per street
+      }
+    }
+    if (groundHost.style.display !== (painted ? "block" : "none")) {
+      groundHost.style.display = painted ? "block" : "none";
+    }
+    for (const [id, el] of roadEls) {
+      if (!shown.has(id) && el.style.display !== "none") el.style.display = "none";
+    }
+  }
+
+  // Project a building's visible facade point into the lens using the exact same camera basis
+  // as LENS_FRAGMENT, so floating labels sit on the part of the polygon that can be seen.
+  function projectBuilding(b) {
+    if (!view?.entered || !viewer || !lens?.width || !lens?.height) return null;
+    const h = viewer.camera.heading;
+    const p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h);
+    const sp = Math.sin(p), cp = Math.cos(p);
+    const fwd = [sh * cp, ch * cp, sp];
+    const right = [ch, -sh, 0];
+    const up = [-sh * sp, -ch * sp, cp];
+    const scaleX = 111320 * Math.cos((view.lat * Math.PI) / 180);
+    // Anchor on the level of the facade the visibility test actually found open. When that is
+    // unknown, fall back to the street level of the same datum (eyeLevel() minus the camera's
+    // stand) rather than view.ground, which Cesium reports in its own datum.
+    const streetLevel = eyeLevel() - 2.5;
+    const baseLevel = Number.isFinite(b.visibleLevel) ? b.visibleLevel
+      : Number.isFinite(b.baseHeight) ? b.baseHeight : streetLevel;
+    const anchorLat = b.visiblePoint?.lat ?? b.lat;
+    const anchorLng = b.visiblePoint?.lng ?? b.lng;
+    const d = [
+      (anchorLng - view.lng) * scaleX,
+      (anchorLat - view.lat) * 111320,
+      baseLevel - eyeLevel()
+    ];
+    const dot = axis => axis[0] * d[0] + axis[1] * d[1] + axis[2] * d[2];
+    const z = dot(fwd);
+    if (z <= 1) return null;
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const [tanH, tanV] = lensTan(fov, lens.width / lens.height);
+    const nx = dot(right) / (z * tanH);
+    const ny = dot(up) / (z * tanV);
+    if (Math.abs(nx) > 0.95 || Math.abs(ny) > 0.9) return null;
+    return { sx: ((nx + 1) / 2) * lens.clientWidth, sy: ((1 - ny) / 2) * lens.clientHeight };
+  }
+
+  // The card is a screen-space rectangle: at wide FOV it spans tens of metres of facade, so the
+  // worker's single-line probe cannot see a nearer wall inside it. Test the rectangle's corners
+  // against the same occluder prisms the highlight uses, at the live FOV.
+  const CARD_H = 35, CARD_GAP = 8;
+  function cardBlocked(b, at, w) {
+    if (!view.occluders || !lens?.clientWidth) return false;
+    if (!b._cardW) b._cardW = labelEls.get(b.id)?.querySelector(".svk-bldg-card")?.offsetWidth || w;
+    const h = viewer.camera.heading, p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
+    const fwd = [sh * cp, ch * cp, sp], right = [ch, -sh, 0], up = [-sh * sp, -ch * sp, cp];
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const [tanH, tanV] = lensTan(fov, lens.width / lens.height);
+    const cw = lens.clientWidth, chh = lens.clientHeight;
+    const scaleX = 111320 * Math.cos((view.lat * Math.PI) / 180);
+    const D = Math.hypot((b.visiblePoint.lng - view.lng) * scaleX, (b.visiblePoint.lat - view.lat) * 111320);
+    if (!(D > 1)) return false;
+    if (!b._occKey) b._occKey = b.nameTC || String(b.nameEN || "").toUpperCase();
+    const eye = eyeLevel();
+    for (const px of [at.sx - b._cardW / 2, at.sx + b._cardW / 2, at.sx]) {
+      for (const py of [at.sy - CARD_GAP - CARD_H, at.sy - CARD_GAP]) {
+        const nx = (px / cw) * 2 - 1, ny = 1 - (py / chh) * 2;
+        const dx = fwd[0] + right[0] * nx * tanH + up[0] * ny * tanV;
+        const dy = fwd[1] + right[1] * nx * tanH + up[1] * ny * tanV;
+        const dz = fwd[2] + right[2] * nx * tanH + up[2] * ny * tanV;
+        const hl = Math.hypot(dx, dy);
+        if (hl < 1e-6) continue;
+        const k = D / hl;
+        if (core.occludersBlockPoint(view.occluders, view.lat, view.lng, eye,
+          view.lat + dy * k / 111320, view.lng + dx * k / scaleX, eye + dz * k, b._occKey)) return true;
+      }
+    }
+    return false;
+  }
+
+  function visibleLabels() {
+    if (!view?.entered || !view.buildingsEnabled || !view.buildings?.length || !labelsHost) return [];
+    const out = [];
+    const placed = [];
+    const heading = core.normalizeHeading(cesium().Math.toDegrees(viewer.camera.heading));
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const aspect = (lens?.width || viewer.scene.canvas.width) / Math.max(1, lens?.height || viewer.scene.canvas.height);
+    const halfFov = core.fovDegrees(fov, aspect).horizontal / 2;
+    for (const b of labelSorted) {
+      // Only buildings whose visible facade point lies inside the view fan (heading +/- FOV / 2).
+      const visLat = b.visiblePoint?.lat ?? b.lat;
+      const visLng = b.visiblePoint?.lng ?? b.lng;
+      const visBearing = Number.isFinite(b.visibleBearing) ? b.visibleBearing : core.bearing(view.lat, view.lng, visLat, visLng);
+      if (!Number.isFinite(visBearing) || core.angleDifference(visBearing, heading) > halfFov) continue;
+      const at = projectBuilding(b);
+      if (!at) continue;
+      // Show each label at its respective base-level position — never floated upward. A label
+      // that would sit directly on top of an already-placed one at its true height is left out.
+      const w = Math.max(110, Math.min(190, (b.nameTC.length + b.nameEN.length) * 4.5));
+      if (cardBlocked(b, at, w)) continue; // a nearer wall sits inside the card rectangle
+      const clash = placed.some(box => Math.abs(box.x - at.sx) < (box.w + w) / 2 && Math.abs(box.y - at.sy) < 38);
+      if (clash) continue;
+      placed.push({ x: at.sx, y: at.sy, w });
+      out.push({ b, sx: at.sx, sy: at.sy });
+    }
+    return out;
+  }
+
+  function placeLabels() {
+    if (!labelsHost) return;
+    const items = visibleLabels();
+    if (!items.length) {
+      if (labelsHost.style.display !== "none") labelsHost.style.display = "none";
+      for (const el of labelEls.values()) {
+        if (el.style.display !== "none") el.style.display = "none";
+      }
+      return;
+    }
+    if (labelsHost.style.display !== "block") labelsHost.style.display = "block";
+    const shown = new Set();
+    for (const { b, sx, sy } of items) {
+      const el = labelEls.get(b.id);
+      if (!el) continue;
+      shown.add(b.id);
+      if (el.style.display !== "block") el.style.display = "block";
+      const px = Math.round(sx * 2) / 2, py = Math.round(sy * 2) / 2;
+      if (el._sx !== px) { el.style.left = `${px}px`; el._sx = px; }
+      if (el._sy !== py) { el.style.top = `${py}px`; el._sy = py; }
+    }
+    for (const [id, el] of labelEls) {
+      if (!shown.has(id) && el.style.display !== "none") el.style.display = "none";
+    }
   }
 
   /* ---- surrounding panoramas as pointing arrows on the road (Street View style) ---- */
@@ -850,11 +2728,15 @@
 
   /* ---- auto alignment: SIFT feature extraction & matching between mesh pano and Google pano ---- */
 
-  function siftGray(data, w, h) {
+  function toGray(data, w, h) {
     const g = new Float32Array(w * h);
     for (let i = 0, p = 0; i < w * h; i += 1, p += 4) g[i] = (data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114) / 255;
-    // The mesh render and the photo differ in exposure and contrast; standardising each panorama
-    // lets descriptors compare structure instead of brightness.
+    return g;
+  }
+
+  // The mesh render and the photo differ in exposure and contrast; standardising each panorama
+  // lets descriptors compare structure instead of brightness.
+  function standardise(g) {
     let mean = 0;
     for (let i = 0; i < g.length; i += 1) mean += g[i];
     mean /= g.length;
@@ -863,6 +2745,10 @@
     sd = Math.sqrt(sd / g.length) || 1e-6;
     for (let i = 0; i < g.length; i += 1) g[i] = Math.max(0, Math.min(1, 0.5 + ((g[i] - mean) / sd) * 0.2));
     return g;
+  }
+
+  function siftGray(data, w, h) {
+    return standardise(toGray(data, w, h));
   }
 
   function blurSep(src, w, h, sigma) {
@@ -890,9 +2776,44 @@
     return out;
   }
 
+  // Separable Gaussian with a different sigma per axis. The mesh frame is band-limited
+  // horizontally and vertically by different amounts, so the photo has to be softened by
+  // the same amounts before the two panoramas can be compared feature by feature.
+  function blurSepXY(src, w, h, sx, sy) {
+    const rx = Math.max(1, Math.ceil(sx * 3));
+    const ky = new Float32Array(rx * 2 + 1);
+    let sum = 0;
+    for (let i = -rx; i <= rx; i += 1) { ky[i + rx] = Math.exp(-(i * i) / (2 * sx * sx)); sum += ky[i + rx]; }
+    for (let i = 0; i < ky.length; i += 1) ky[i] /= sum;
+    const ry = Math.max(1, Math.ceil(sy * 3));
+    const kx = new Float32Array(ry * 2 + 1);
+    sum = 0;
+    for (let i = -ry; i <= ry; i += 1) { kx[i + ry] = Math.exp(-(i * i) / (2 * sy * sy)); sum += kx[i + ry]; }
+    for (let i = 0; i < kx.length; i += 1) kx[i] /= sum;
+    const tmp = new Float32Array(w * h);
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        let acc = 0;
+        for (let i = -rx; i <= rx; i += 1) acc += src[y * w + Math.min(w - 1, Math.max(0, x + i))] * ky[i + rx];
+        tmp[y * w + x] = acc;
+      }
+    }
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        let acc = 0;
+        for (let i = -ry; i <= ry; i += 1) acc += tmp[Math.min(h - 1, Math.max(0, y + i)) * w + x] * kx[i + ry];
+        out[y * w + x] = acc;
+      }
+    }
+    return out;
+  }
+
   // Scale-space DoG extrema, edge rejection, dominant orientations and 4x4x8 descriptors:
   // the SIFT pipeline, run on both compass-space panoramas so matches are world-referenced.
-  function siftFeatures(gray, W, H) {
+  // The band limits extraction to the rows that carry signal, so the strongest features
+  // are not spent on the sky and the ground that can never correspond.
+  function siftFeatures(gray, W, H, band) {
     const S = 3, sigma0 = 1.6, k = Math.pow(2, 1 / S);
     const keys = [];
     let base = gray, bw = W, bh = H, oct = 0;
@@ -909,6 +2830,7 @@
         for (let i = 0; i < d.length; i += 1) d[i] = gauss[s + 1][i] - gauss[s][i];
         dog.push(d);
       }
+      const scale = Math.pow(2, oct);
       for (let s = 1; s <= S; s += 1) {
         const cur = dog[s], prev = dog[s - 1], next = dog[s + 1];
         const img = gauss[s];
@@ -917,7 +2839,7 @@
           for (let x = 1; x < bw - 1; x += 1) {
             const i = y * bw + x;
             const v = cur[i];
-            if (Math.abs(v) < 0.015) continue;
+            if (Math.abs(v) < 0.01) continue;
             let isMax = true, isMin = true;
             for (let dy = -1; dy <= 1 && (isMax || isMin); dy += 1) {
               for (let dx = -1; dx <= 1; dx += 1) {
@@ -934,6 +2856,8 @@
               }
             }
             if (!isMax && !isMin) continue;
+            const ky = y * scale;
+            if (band && (ky < band.y0 || ky >= band.y1)) continue;
             const dxx = cur[i + 1] + cur[i - 1] - 2 * v;
             const dyy = cur[i + bw] + cur[i - bw] - 2 * v;
             const dxy = (cur[i + bw + 1] - cur[i + bw - 1] - cur[i - bw + 1] + cur[i - bw - 1]) / 4;
@@ -967,7 +2891,7 @@
               const orient = ((b + 0.5) / 36) * 2 * Math.PI - Math.PI;
               const desc = siftDescriptor(img, bw, bh, x, y, sigLocal, orient);
               if (!desc) continue;
-              keys.push({ x: x * Math.pow(2, oct), y: y * Math.pow(2, oct), contrast: Math.abs(v), desc });
+              keys.push({ x: x * scale, y: ky, contrast: Math.abs(v), desc });
             }
           }
         }
@@ -1034,26 +2958,110 @@
     return desc;
   }
 
+  // The shift is read from the pixels, not from the keypoints. A keypoint in the soft
+  // mesh render sits a little off the corner it belongs to, and that bias would land
+  // straight in the correction; the correlation finds the same shift from the content
+  // itself. The SIFT consensus is kept as the evidence that the two panoramas really
+  // do show the same place - a repetitive facade can fool a correlation peak, but it
+  // cannot produce a dozen SIFT inliers that agree on one shift.
+  function correlateShift(mesh, google, MW, MH, band) {
+    // The band is a range of pixel rows, so it has to be whole rows: a fractional
+    // start would index the buffer in between and poison every sum with NaN.
+    const y0 = Math.max(0, Math.floor(band.y0));
+    const y1 = Math.min(MH, Math.ceil(band.y1));
+    const rows = Math.max(1, y1 - y0);
+    // The means are removed so that a difference in exposure cannot steer the peak.
+    let meshSum = 0, googleSum = 0;
+    for (let my = y0; my < y1; my += 1) {
+      for (let mx = 0; mx < MW; mx += 1) {
+        meshSum += mesh[((my * MW + mx) * 4) + 1];
+        googleSum += google[((my * MW + mx) * 4) + 1];
+      }
+    }
+    const meshMean = meshSum / (rows * MW);
+    const googleMean = googleSum / (rows * MW);
+    const scores = [];
+    for (let shift = -80; shift <= 80; shift += 1) {
+      let num = 0, dm = 0, dg = 0;
+      for (let my = y0; my < y1; my += 1) {
+        for (let mx = 0; mx < MW; mx += 1) {
+          const m = mesh[((my * MW + mx) * 4) + 1] - meshMean;
+          const gx = ((mx + shift) % MW + MW) % MW;
+          const g = google[((my * MW + gx) * 4) + 1] - googleMean;
+          num += m * g;
+          dm += m * m;
+          dg += g * g;
+        }
+      }
+      // A flat band carries no shape: the correlation of it is undefined, not a number.
+      const denom = Math.sqrt(dm * dg);
+      scores.push({ shift, score: denom > 0 ? num / denom : 0 });
+    }
+    let best = scores[0];
+    for (const s of scores) if (s.score > best.score) best = s;
+    // A parabola through the peak gives the sub-pixel position.
+    const at = shift => (scores.find(s => s.shift === shift) || { score: 0 }).score;
+    const left = at(best.shift - 1), right = at(best.shift + 1);
+    const denom = left - 2 * best.score + right;
+    const fine = denom !== 0 ? best.shift + (0.5 * (left - right)) / denom : best.shift;
+    // The same question in the vertical: how far the horizon sits above or below.
+    const vScores = [];
+    for (let shift = -20; shift <= 20; shift += 1) {
+      let num = 0, dm = 0, dg = 0;
+      for (let my = y0; my < y1; my += 1) {
+        const gy = Math.min(MH - 1, Math.max(0, Math.round(my + shift)));
+        for (let mx = 0; mx < MW; mx += 1) {
+          const m = mesh[((my * MW + mx) * 4) + 1] - meshMean;
+          const g = google[((gy * MW + mx) * 4) + 1] - googleMean;
+          num += m * g;
+          dm += m * m;
+          dg += g * g;
+        }
+      }
+      const denom = Math.sqrt(dm * dg);
+      vScores.push({ shift, score: denom > 0 ? num / denom : 0 });
+    }
+    let vBest = vScores[0];
+    for (const s of vScores) if (s.score > vBest.score) vBest = s;
+    const vAt = shift => (vScores.find(s => s.shift === shift) || { score: 0 }).score;
+    const vLeft = vAt(vBest.shift - 1), vRight = vAt(vBest.shift + 1);
+    const vDenom = vLeft - 2 * vBest.score + vRight;
+    const vFine = vDenom !== 0 ? vBest.shift + (0.5 * (vLeft - vRight)) / vDenom : vBest.shift;
+    return { shift: fine, score: best.score, vShift: vFine, vScore: vBest.score };
+  }
+
   // Lowe ratio test, then RANSAC on a circular-translation model: the two compass panoramas differ
   // by a heading shift (wrap-around) and a horizon shift, so one match proposes the whole transform.
   function siftMatch(a, b, W, H) {
     const pairs = [];
     for (let i = 0; i < a.length; i += 1) {
       let best = Infinity, second = Infinity, bi = -1;
+      const da = a[i].desc;
       for (let j = 0; j < b.length; j += 1) {
         let d = 0;
-        const da = a[i].desc, db = b[j].desc;
-        for (let c = 0; c < 128; c += 1) { const t = da[c] - db[c]; d += t * t; }
+        const db = b[j].desc;
+        // The squared distance only grows, so once it passes the runner-up the rest of
+        // the 128 dimensions cannot change the verdict and are skipped. That turns the
+        // brute-force comparison from a full scan into a handful of dimensions.
+        const limit = second;
+        for (let c = 0; c < 128; c += 1) {
+          const t = da[c] - db[c];
+          d += t * t;
+          if (d >= limit) break;
+        }
         if (d < best) { second = best; best = d; bi = j; } else if (d < second) second = d;
       }
-      if (bi >= 0 && best < 0.7225 * second) {
+      // Lowe's ratio test. The mesh render and the photo never look identical, so the
+      // threshold is a little looser than the textbook 0.7: too strict and the handful of
+      // genuine correspondences is thrown away with the noise.
+      if (bi >= 0 && best < 0.8 * second) {
         let du = b[bi].x - a[i].x;
         du = ((du % W) + W) % W;
         if (du > W / 2) du -= W;
         pairs.push({ du, dv: b[bi].y - a[i].y });
       }
     }
-    if (pairs.length < 4) return { pairs: pairs.length, inliers: 0, du: 0, dv: 0 };
+    if (pairs.length < 4) return { pairs: pairs.length, inliers: 0, du: 0, dv: 0, rms: 0 };
     const wrap = d => { d = ((d % W) + W) % W; return d > W / 2 ? d - W : d; };
     let bestSet = null;
     for (let it = 0; it < 300; it += 1) {
@@ -1062,14 +3070,41 @@
       for (const p of pairs) if (Math.abs(wrap(p.du - h.du)) <= 2 && Math.abs(p.dv - h.dv) <= 2) set.push(p);
       if (!bestSet || set.length > bestSet.length) bestSet = set;
     }
-    let sx = 0, sy = 0, dv = 0;
-    for (const p of bestSet) {
-      const ang = (p.du / W) * 2 * Math.PI;
-      sx += Math.cos(ang); sy += Math.sin(ang);
-      dv += p.dv;
+    // The first consensus is only a seed: re-fitting on its inliers and collecting
+    // the matches around the new estimate tightens the shift, and a second round
+    // usually finds a few more matches the first one missed.
+    let du = 0, dv = 0;
+    let inliers = bestSet;
+    for (let round = 0; round < 4; round += 1) {
+      let sx = 0, sy = 0, sdv = 0;
+      for (const p of inliers) {
+        const ang = (p.du / W) * 2 * Math.PI;
+        sx += Math.cos(ang); sy += Math.sin(ang);
+        sdv += p.dv;
+      }
+      const ndu = (Math.atan2(sy, sx) / (2 * Math.PI)) * W;
+      const ndv = sdv / inliers.length;
+      const refined = pairs.filter(p => Math.abs(wrap(p.du - ndu)) <= 1.5 && Math.abs(p.dv - ndv) <= 1.5);
+      du = ndu;
+      dv = ndv;
+      if (refined.length <= inliers.length) break;
+      inliers = refined;
     }
-    const du = (Math.atan2(sy, sx) / (2 * Math.PI)) * W;
-    return { pairs: pairs.length, inliers: bestSet.length, du, dv: dv / bestSet.length };
+    // The median of the inliers, not their mean: a stray match that slipped into the
+    // consensus would drag a mean around, but it cannot move a median much.
+    const unwrapped = inliers.map(p => du + wrap(p.du - du)).sort((a, b) => a - b);
+    const mid = unwrapped.length >> 1;
+    du = unwrapped.length % 2 ? unwrapped[mid] : (unwrapped[mid - 1] + unwrapped[mid]) / 2;
+    dv = inliers.map(p => p.dv).sort((a, b) => a - b)[mid];
+    // How far the inliers sit from the fitted shift: a tight residual means the two
+    // panoramas really do line up, a loose one means the consensus is noise.
+    let sum = 0;
+    for (const p of inliers) {
+      const ex = wrap(p.du - du), ey = p.dv - dv;
+      sum += ex * ex + ey * ey;
+    }
+    const rms = inliers.length ? Math.sqrt(sum / inliers.length) : 0;
+    return { pairs: pairs.length, inliers: inliers.length, du, dv, rms };
   }
 
   // Resolves once every tileset has been loaded for a couple of consecutive checks, so the
@@ -1157,10 +3192,10 @@
   // keypoints/descriptors are extracted from both. Ratio-test matches are fitted with RANSAC to a
   // circular translation (heading shift + horizon shift), so the correction comes from verified
   // feature correspondences rather than a correlation peak that a repetitive facade can fake.
-  const MESH_PANO_W = 256;
-  const MESH_PANO_H = 128;
-  const MESH_HEADINGS = 12;
-  const MESH_FRAME = 128;
+  const MESH_PANO_W = 384;
+  const MESH_PANO_H = 192;
+  const MESH_FRAME = 160;
+  const MESH_MAX_HEADINGS = 16;
 
   function buildMeshPano(target, eye) {
     const C = cesium();
@@ -1173,34 +3208,78 @@
     tmp.width = FS;
     tmp.height = FS;
     const ctx = tmp.getContext("2d", { willReadFrequently: true });
-    const tan = lensTan(C.Math.toRadians(100), 1);
-    for (let hi = 0; hi < MESH_HEADINGS; hi += 1) {
-      const hdeg = (hi * 360) / MESH_HEADINGS;
+    // The angular spans of the frame are the site's own frustum, read off the camera
+    // instead of assumed. The old fixed 100 degree square frame claimed twice the
+    // real horizontal span and three times the vertical one, so every pixel was
+    // filed under the wrong compass bearing and the matcher compared two different
+    // parts of the world - which is why the alignment rarely agreed on a shift.
+    const tan = lensTan(
+      Number.isFinite(camera.frustum?.fov) ? camera.frustum.fov : Math.PI / 3,
+      canvas.width / Math.max(1, canvas.height)
+    );
+    const halfFov = (Math.atan(tan[0]) * 180) / Math.PI;
+    const halfFovRad = Math.atan(tan[0]);
+    const halfV = (Math.atan(tan[1]) * 180) / Math.PI;
+    // Frames are spaced so that they overlap. A gap would leave a black wedge in the
+    // equirect and throw away the keypoints behind it.
+    const headings = Math.max(4, Math.min(MESH_MAX_HEADINGS, Math.ceil(360 / Math.max(1, 2 * halfFov)) + 1));
+    // Every frame is kept, and the equirect is filled from the frames afterwards. Filling
+    // it the other way round - scattering each frame's pixels into the equirect - puts
+    // every feature half a pixel off its true place, and a systematic error of a few
+    // degrees is exactly what the matcher cannot tolerate.
+    const frames = [];
+    for (let hi = 0; hi < headings; hi += 1) {
+      const hdeg = (hi * 360) / headings;
       camera.setView({ destination: eye, orientation: { heading: C.Math.toRadians(hdeg), pitch: 0, roll: 0 } });
       viewer.render();
       ctx.drawImage(canvas, 0, 0, FS, FS);
-      const d = ctx.getImageData(0, 0, FS, FS).data;
-      const hrad = (hdeg * Math.PI) / 180;
-      const sh = Math.sin(hrad), ch = Math.cos(hrad);
-      for (let y = 0; y < FS; y += 1) {
-        const t = (1 - ((y + 0.5) / FS) * 2) * tan[1];
-        for (let x = 0; x < FS; x += 1) {
-          const s = (((x + 0.5) / FS) * 2 - 1) * tan[0];
-          const east = sh + s * ch, north = ch - s * sh, up = t;
-          const len = Math.sqrt(east * east + north * north + up * up);
-          const compass = Math.atan2(east, north);
-          const elev = Math.asin(Math.max(-1, Math.min(1, up / len)));
-          let u = compass / (2 * Math.PI);
-          u -= Math.floor(u);
-          const v = 0.5 - elev / Math.PI;
-          const mx = Math.floor(u * MW), my = Math.floor(v * MH);
-          if (my < 0 || my >= MH) continue;
-          const o = (my * MW + mx) * 4, p = (y * FS + x) * 4;
-          out[o] = d[p]; out[o + 1] = d[p + 1]; out[o + 2] = d[p + 2]; out[o + 3] = 255;
+      frames.push({ hrad: (hdeg * Math.PI) / 180, data: ctx.getImageData(0, 0, FS, FS).data });
+    }
+    for (let my = 0; my < MH; my += 1) {
+      const elev = (0.5 - (my + 0.5) / MH) * Math.PI;
+      const tanElev = Math.tan(elev);
+      for (let mx = 0; mx < MW; mx += 1) {
+        const compass = ((mx + 0.5) / MW) * 2 * Math.PI;
+        let bestD = Infinity;
+        let bestFrame = null;
+        let bx = 0, by = 0;
+        for (const frame of frames) {
+          let d = compass - frame.hrad;
+          d = ((d % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+          if (d > Math.PI) d -= 2 * Math.PI;
+          const ad = Math.abs(d);
+          if (ad > halfFovRad) continue;
+          // The frame's own horizontal offset and how far up or down the ray points.
+          const s = Math.tan(d);
+          const t = tanElev * Math.sqrt(1 + s * s);
+          if (Math.abs(s) > tan[0] || Math.abs(t) > tan[1]) continue;
+          // The frame whose centre the ray is closest to is the least distorted, so it
+          // is the one that wins the pixel.
+          if (ad >= bestD) continue;
+          bestD = ad;
+          bestFrame = frame;
+          bx = ((s / tan[0] + 1) / 2) * FS - 0.5;
+          by = ((1 - t / tan[1]) / 2) * FS - 0.5;
         }
+        if (!bestFrame) continue;
+        // Bilinear from the frame, so the equirect is a smooth image and not a field of
+        // hard blocks: nearest-neighbour upsampling would sharpen the mesh into
+        // something the photo never looks like.
+        const x0 = Math.floor(bx), y0 = Math.floor(by);
+        const fx = bx - x0, fy = by - y0;
+        const xa = Math.min(FS - 1, Math.max(0, x0)), xb2 = Math.min(FS - 1, Math.max(0, x0 + 1));
+        const ya = Math.min(FS - 1, Math.max(0, y0)), yb2 = Math.min(FS - 1, Math.max(0, y0 + 1));
+        const d = bestFrame.data;
+        const o = (my * MW + mx) * 4;
+        for (let c = 0; c < 3; c += 1) {
+          const top = d[(ya * FS + xa) * 4 + c] * (1 - fx) + d[(ya * FS + xb2) * 4 + c] * fx;
+          const bottom = d[(yb2 * FS + xa) * 4 + c] * (1 - fx) + d[(yb2 * FS + xb2) * 4 + c] * fx;
+          out[o + c] = top * (1 - fy) + bottom * fy;
+        }
+        out[o + 3] = 255;
       }
     }
-    return out;
+    return { data: out, halfFov, halfV, headings };
   }
 
   function googleCompassPano(target) {
@@ -1251,26 +3330,48 @@
     try {
       camera.cancelFlight?.();
       const MW = MESH_PANO_W, MH = MESH_PANO_H;
-      const meshPano = buildMeshPano(target, eye);
+      const mesh = buildMeshPano(target, eye);
       camera.setView({ destination: restore.position, orientation: restore.orientation });
       viewer.render();
       const googlePano = googleCompassPano(target);
-      const meshKeys = siftFeatures(siftGray(meshPano, MW, MH), MW, MH);
-      const googleKeys = siftFeatures(siftGray(googlePano, MW, MH), MW, MH);
-      // Only the horizon band carries street-level signal; the mesh pano has no zenith or nadir,
-      // so keypoints outside that band cannot correspond and are dropped before matching.
-      const band0 = MH * 0.28, band1 = MH * 0.72;
-      const inBand = kp => kp.y >= band0 && kp.y < band1;
-      const mk = meshKeys.filter(inBand);
-      const gk = googleKeys.filter(inBand);
+      // Only the elevations the mesh render actually reaches carry signal: the frame
+      // spans halfV degrees above and below the horizon, so keypoints outside that
+      // band have nothing to correspond to and only dilute the ratio test.
+      const band = {
+        y0: Math.max(0, Math.floor(MH * (0.5 - mesh.halfV / 180))),
+        y1: Math.min(MH, Math.ceil(MH * (0.5 + mesh.halfV / 180)))
+      };
+      const mk = siftFeatures(siftGray(mesh.data, MW, MH), MW, MH, band);
+      // The mesh render is band-limited by the frame it was drawn into, so the photo is
+      // softened by the same amount before the two are compared: the same corner has to
+      // look the same sharpness in both, or the descriptors never agree.
+      const blurX = (360 * MESH_FRAME) / (MW * 2 * mesh.halfFov);
+      const blurY = (180 * MESH_FRAME) / (MH * 2 * mesh.halfV);
+      const photo = blurSepXY(toGray(googlePano, MW, MH), MW, MH,
+        Math.max(0.35, blurX / 2), Math.max(0.35, blurY / 2));
+      const gk = siftFeatures(standardise(photo), MW, MH, band);
       if (mk.length < 4 || gk.length < 4) return skip("too few SIFT keypoints in the horizon band");
       const fit = siftMatch(mk, gk, MW, MH);
-      const offset = (fit.du / MW) * 360;
-      const pitchOffset = (fit.dv / MH) * 180;
       const ratio = fit.pairs ? fit.inliers / fit.pairs : 0;
-      // Trust the fit only when enough RANSAC inliers agree on one circular shift; the heading
-      // bound keeps a stray repetitive match from swinging the view tens of degrees.
-      const accepted = fit.inliers >= 6 && ratio >= 0.25 && Math.abs(offset) <= 30 && Math.abs(pitchOffset) <= 12;
+      // The content gives the shift, the features confirm it: the correlation peak has
+      // to sit on top of the SIFT consensus, and only then is the shift believed.
+      const corr = correlateShift(mesh.data, googlePano, MW, MH, band);
+      const agree = Math.abs(corr.shift - fit.du) <= 8;
+      // The horizontal shift is read from the pixels - that is where the sub-pixel
+      // accuracy comes from - but only after the features have confirmed it.
+      const du = agree ? corr.shift : fit.du;
+      // The vertical shift comes from the feature consensus: the mesh is rendered
+      // through perspective frames, which compress the elevation away from their
+      // centre, so a pixel correlation in the vertical reads a bias, not a horizon.
+      const dv = fit.dv;
+      const offset = (du / MW) * 360;
+      const pitchOffset = (dv / MH) * 180;
+      // Trust the fit only when enough RANSAC inliers agree on one circular shift, the
+      // content correlation agrees with them, and the peak is a real one. The heading
+      // bound only has to stop a half-turn flip, which would put the panorama on the
+      // wrong side of the street: Google's own pose heading can be tens of degrees off.
+      const accepted = fit.inliers >= 6 && ratio >= 0.25 && fit.rms <= 2 && agree
+        && corr.score >= 0.3 && Math.abs(offset) <= 90 && Math.abs(pitchOffset) <= 12;
       return {
         method: "sift",
         offset,
@@ -1280,6 +3381,11 @@
         keypoints: { mesh: mk.length, google: gk.length },
         matches: fit.pairs,
         inliers: fit.inliers,
+        residual: +fit.rms.toFixed(2),
+        correlation: +corr.score.toFixed(4),
+        pitchCorrelation: +corr.vScore.toFixed(4),
+        consensus: +(fit.du / MW * 360).toFixed(3),
+        coverage: { halfFov: +mesh.halfFov.toFixed(1), halfV: +mesh.halfV.toFixed(1), headings: mesh.headings },
         score: +ratio.toFixed(3),
         mean: null,
         confidence: fit.inliers,
@@ -1405,11 +3511,16 @@
         baseFov: keep ? (keep.baseFov ?? keep.fov) : null, zoom: keep ? keep.zoom : 1,
         want: null, imageData: null
       };
+      // Reaching a new panorama ends any walk that was looking for one.
+      const walkedTo = walkTarget;
+      walkTarget = null;
       emit("view-loaded", {
         panoId: view.panoId, lat: view.lat, lng: view.lng, width: view.imageWidth, height: view.imageHeight, alpha: view.alpha,
         alignOffset: 0, alignment: null, eyeHeight: height, groundHeight: ground, googleEyeHeight: googleEye,
         cameraHeight: stand, neighbours: neighbours.length, keptPose: Boolean(keep)
       });
+      if (walkedTo) placeWalkPin();
+      emitWalkState();
       if (keep) {
         const C = cesium();
         lockControls(true);
@@ -1426,14 +3537,18 @@
           lens.style.opacity = String(view.alpha);
         }
         if (viewer.scene.canvas) viewer.scene.canvas.style.cursor = "grab";
-        paintLens();
-        placeBalls();
-        syncSiteTags();
-        viewer.scene.requestRender();
+    paintLens();
+    placeBalls();
+    syncSiteTags();
+    viewer.scene.requestRender();
+        const angles = core.fovDegrees(Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3,
+          (lens?.width || viewer.scene.canvas.width) / Math.max(1, lens?.height || viewer.scene.canvas.height));
         emit("view-entered", {
           panoId: view.panoId,
           compass: core.normalizeHeading(C.Math.toDegrees(viewer.camera.heading)),
-          pitch: C.Math.toDegrees(viewer.camera.pitch)
+          pitch: C.Math.toDegrees(viewer.camera.pitch),
+          horizontalFov: angles.horizontal,
+          verticalFov: angles.vertical
         });
       } else {
         const queued = pendingEnter;
@@ -1510,22 +3625,33 @@
     paintLens();
     placeBalls();
     viewer.scene.requestRender();
-    emit("view-entered", { panoId: view.panoId, compass, pitch });
+    const angles = core.fovDegrees(Number.isFinite(camera.frustum?.fov) ? camera.frustum.fov : Math.PI / 3,
+      (lens?.width || viewer.scene.canvas.width) / Math.max(1, lens?.height || viewer.scene.canvas.height));
+    emit("view-entered", {
+      panoId: view.panoId, compass, pitch,
+      horizontalFov: angles.horizontal, verticalFov: angles.vertical
+    });
+    emitWalkState();
   }
 
   function leaveView() {
     if (!view || !view.entered || !attach()) return;
     const camera = viewer.camera;
     view.entered = false;
+    lastPose = null;
     syncSiteTags();
     look = null;
     hideBalls();
+    if (labelsHost) labelsHost.style.display = "none";
+    if (groundHost) groundHost.style.display = "none";
+    if (hl3dCanvas) hl3dCanvas.style.display = "none";
     if (lens) lens.style.display = "none";
     if (viewer.scene.canvas) viewer.scene.canvas.style.cursor = "";
     if (view.zoom !== 1 && view.baseFov !== null && Number.isFinite(camera.frustum?.fov)) camera.frustum.fov = view.baseFov;
     view.zoom = 1;
     lockControls(false);
     camera.setView({ destination: view.restore.position, orientation: view.restore.orientation });
+    clearWalk();
     viewer.scene.requestRender();
     emit("view-left", { panoId: view.panoId });
   }
@@ -1554,6 +3680,206 @@
     emit("view-alpha", { alpha });
   }
 
+  /* ---- point-to-go: aim at the photo, walk the target with the keyboard ---- */
+
+  const WALK_STEP_M = 5;
+  const WALK_FINE_M = 1;
+  const WALK_REACH_M = 25;
+  const WALK_PIN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7Zm0 9.6A2.6 2.6 0 1 1 12 6.4a2.6 2.6 0 0 1 0 5.2Z"/></svg>';
+
+  // Invert a lens pixel through the basis the shader uses (dir = fwd + right·nx·tanH + up·ny·tanV)
+  // and take the ground position the ray points at, so a click on the photo names a place to stand.
+  // A ray that never meets the street (sky, upper floors) still resolves to the road ahead of it.
+  function groundUnderPixel(clientX, clientY) {
+    if (!view?.entered || !lens?.clientWidth || !lens?.clientHeight) return null;
+    const rect = lens.getBoundingClientRect();
+    if (!(rect.width > 1 && rect.height > 1)) return null;
+    const h = viewer.camera.heading, p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
+    const fwd = [sh * cp, ch * cp, sp], right = [ch, -sh, 0], up = [-sh * sp, -ch * sp, cp];
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const [tanH, tanV] = lensTan(fov, lens.width / lens.height);
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const dx = fwd[0] + right[0] * nx * tanH + up[0] * ny * tanV;
+    const dy = fwd[1] + right[1] * nx * tanH + up[1] * ny * tanV;
+    const dz = fwd[2] + right[2] * nx * tanH + up[2] * ny * tanV;
+    const hl = Math.hypot(dx, dy);
+    if (!(hl > 1e-6)) return null;
+    const ux = dx / hl, uy = dy / hl, uz = dz / Math.hypot(dx, dy, dz);
+    const stand = Number.isFinite(view.stand) && view.stand > 0 ? view.stand : 2.5;
+    // Where the sight line meets the street; looking at the horizon (or above it) walks a full step
+    // block instead, so an aim at a distant tower still moves you toward it.
+    const range = Math.min(120, Math.max(8, stand / Math.max(0.05, -uz)));
+    const at = core.offsetByMetres(view.lat, view.lng, ux * range, uy * range);
+    return { lat: at.lat, lng: at.lng, range, east: ux, north: uy };
+  }
+
+  // Ask Google for imagery at a place and remember it as the point the keyboard walks from.
+  // Held keys repeat ~30 times a second, so a walk asks once the movement stops: Google refuses
+  // callers that hammer the search endpoint, and only the final position matters.
+  let walkAskTimer = null;
+  function goTo(lat, lng, reason) {
+    if (!view?.entered) return;
+    const compass = core.normalizeHeading(cesium().Math.toDegrees(viewer.camera.heading));
+    walkTarget = { lat, lng };
+    const dist = core.preciseMetres(view.lat, view.lng, lat, lng);
+    const ask = () => emit("ground-picked", {
+      lat, lng, compass, reason,
+      offsetMeters: Math.round(dist * 10) / 10,
+      compassPoint: core.compassPoint(core.bearing(view.lat, view.lng, lat, lng))
+    });
+    clearTimeout(walkAskTimer);
+    if (reason === "walk") walkAskTimer = setTimeout(ask, 260);
+    else ask();
+    placeWalkPin();
+    emitWalkState();
+    viewer.scene.requestRender();
+  }
+
+  // Metres along a ground direction: keys use the camera's own bearing (forward is where you look,
+  // left/right strafe without turning), a click uses the bearing of the pixel it points at. Steps
+  // come from WGS84 arc lengths, so a 5 m key is 5 m on the ground.
+  function walkVec(east, north, metres) {
+    if (!view?.entered) return;
+    const step = Math.min(25, Math.max(0.5, Number(metres) || WALK_STEP_M));
+    const from = walkTarget || { lat: view.lat, lng: view.lng };
+    const at = core.offsetByMetres(from.lat, from.lng, east * step, north * step);
+    goTo(at.lat, at.lng, "walk");
+  }
+
+  // Both the keys and a pointing click go the same way: they follow the link graph. A panorama that
+  // Google links in that direction is taken straight away, using its own link bearing, which is the
+  // same hop the chevron on the road offers. Only when no link points that way does the request
+  // become a search, and the aimed point the thing that moves.
+  function travel(want, east, north, metres) {
+    if (!view?.entered) return;
+    // Shift is the precision tool: it never hops and never reaches, it moves the aimed point by the
+    // stated metre.
+    const fine = Number(metres) < WALK_STEP_M;
+    if (!fine && (view.neighbours || []).length) {
+      const hop = core.neighbourForHeading({ neighbours: view.neighbours }, want);
+      const to = hop?.neighbour;
+      if (to && hop.gap <= 70 && to.panoId && Number.isFinite(to.lat) && Number.isFinite(to.lng)) {
+        emit("ball-picked", { panoId: to.panoId, lat: to.lat, lng: to.lng, compass: want });
+        return;
+      }
+    }
+    // Nothing linked that way: a fresh aim asks the imagery a block ahead, and once a point is aimed
+    // at, further presses creep toward it 5 m at a time.
+    walkVec(east, north, fine || walkTarget ? metres : WALK_REACH_M);
+  }
+
+  function stepDir(forward, sideways, metres) {
+    if (!view?.entered) return;
+    const h = viewer.camera.heading;
+    const east = forward * Math.sin(h) + sideways * Math.cos(h);
+    const north = forward * Math.cos(h) - sideways * Math.sin(h);
+    travel(core.normalizeHeading((Math.atan2(east, north) * 180) / Math.PI), east, north, metres);
+  }
+
+  function clearWalk() {
+    walkTarget = null;
+    placeWalkPin();
+    emitWalkState();
+  }
+
+  function emitWalkState() {
+    if (!view) return;
+    emit("walk-state", {
+      panoId: view.panoId,
+      active: Boolean(walkTarget),
+      lat: walkTarget?.lat ?? null,
+      lng: walkTarget?.lng ?? null,
+      offsetMeters: walkTarget ? Math.round(core.preciseMetres(view.lat, view.lng, walkTarget.lat, walkTarget.lng) * 10) / 10 : 0,
+      compassPoint: walkTarget ? core.compassPoint(core.bearing(view.lat, view.lng, walkTarget.lat, walkTarget.lng)) : ""
+    });
+  }
+
+  // The pin is drawn where the mesh actually is, so the target you see is the target you asked for.
+  function placeWalkPin() {
+    if (!walkTarget || !view?.entered || !viewer) {
+      if (walkHost?.parentElement) walkHost.remove();
+      walkHost = null;
+      walkEl = null;
+      return;
+    }
+    if (!walkHost || !walkHost.isConnected) {
+      walkHost = document.createElement("div");
+      walkHost.id = "svk-walk-target";
+      walkHost.style.cssText = "position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:hidden;z-index:9551;";
+      walkEl = document.createElement("div");
+      walkEl.className = "svk-walk-pin";
+      walkEl.innerHTML = `${WALK_PIN}<span></span>`;
+      walkHost.appendChild(walkEl);
+      document.body.appendChild(walkHost);
+    }
+    const C = cesium();
+    const transforms = C.SceneTransforms;
+    const toWindow = transforms?.worldToWindowCoordinates || transforms?.wgs84ToWindowCoordinates;
+    if (!toWindow) return;
+    const stand = Number.isFinite(view.stand) && view.stand > 0 ? view.stand : 2.5;
+    let level = (Number.isFinite(view.height) ? view.height : 0) - stand;
+    try {
+      const globe = viewer.scene?.globe;
+      if (globe?.getHeight && C.Cartographic) {
+        const gh = globe.getHeight(C.Cartographic.fromDegrees(walkTarget.lng, walkTarget.lat));
+        if (Number.isFinite(gh) && Math.abs(gh - level) < 60) level = gh;
+      }
+    } catch { /* no terrain sample: keep the pano street level */ }
+    const frame = viewer.scene.canvas.getBoundingClientRect();
+    const point = C.Cartesian3.fromDegrees(walkTarget.lng, walkTarget.lat, level + 0.9);
+    const eye = viewer.scene.camera;
+    // Behind the eye there is no screen position for it at all.
+    if (C.Cartesian3.dot(C.Cartesian3.subtract(point, eye.positionWC, new C.Cartesian3()), eye.directionWC) <= 0) {
+      walkHost.style.display = "none";
+      return;
+    }
+    const sp = toWindow(viewer.scene, point, new C.Cartesian2());
+    if (!sp || !Number.isFinite(sp.x) || !Number.isFinite(sp.y)) {
+      walkHost.style.display = "none";
+      return;
+    }
+    // A target 5 m away on the street sits far below the frame while the camera is level, so an
+    // unclamped pin is invisible exactly when it is needed. Ride the edge instead: the pin then
+    // reads as a direction to walk rather than a spot you can see.
+    walkHost.style.display = "block";
+    const x = Math.round(Math.min(frame.right - 54, Math.max(frame.left + 54, frame.left + sp.x)));
+    const y = Math.round(Math.min(frame.bottom - 12, Math.max(frame.top + 46, frame.top + sp.y)));
+    walkEl.classList.toggle("svk-edge", Math.abs(x - (frame.left + sp.x)) > 1 || Math.abs(y - (frame.top + sp.y)) > 1);
+    if (walkEl._sx !== x) { walkEl.style.left = `${x}px`; walkEl._sx = x; }
+    if (walkEl._sy !== y) { walkEl.style.top = `${y}px`; walkEl._sy = y; }
+    const dist = core.preciseMetres(view.lat, view.lng, walkTarget.lat, walkTarget.lng);
+    const label = `${dist < 9.95 ? (Math.round(dist * 10) / 10).toFixed(1) : Math.round(dist)} m ${core.compassPoint(core.bearing(view.lat, view.lng, walkTarget.lat, walkTarget.lng))}`;
+    if (walkEl.lastChild.textContent !== label) walkEl.lastChild.textContent = label;
+  }
+
+  const WALK_KEYS = {
+    arrowup: [1, 0], w: [1, 0],
+    arrowdown: [-1, 0], s: [-1, 0],
+    arrowleft: [0, -1], a: [0, -1],
+    arrowright: [0, 1], d: [0, 1]
+  };
+
+  window.addEventListener("keydown", event => {
+    if (!event.isTrusted || !view?.entered || event.ctrlKey || event.metaKey || event.altKey) return;
+    const el = event.target;
+    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+    const step = event.shiftKey ? WALK_FINE_M : WALK_STEP_M;
+    const move = WALK_KEYS[String(event.key).toLowerCase()];
+    if (move) {
+      stepDir(move[0], move[1], step);
+    } else if (event.key === "Enter") {
+      const at = walkTarget || { lat: view.lat, lng: view.lng };
+      goTo(at.lat, at.lng, "walk");
+    } else if (event.key === "Backspace") {
+      clearWalk();
+      return;
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+
   /* ---- Street View controls while standing at the eye point: drag looks, wheel zooms ---- */
 
   function canvasEvent(event) {
@@ -1569,7 +3895,7 @@
     // only trusted input (a real user or the test harness) may steer the entered view.
     if (event.button !== 0 || !event.isTrusted || !canvasEvent(event)) return;
     const camera = viewer.camera;
-    look = { id: event.pointerId, x: event.clientX, y: event.clientY, heading: camera.heading, pitch: camera.pitch };
+    look = { id: event.pointerId, x: event.clientX, y: event.clientY, heading: camera.heading, pitch: camera.pitch, moved: 0 };
     if (viewer.scene.canvas) viewer.scene.canvas.style.cursor = "grabbing";
     event.preventDefault();
     event.stopPropagation();
@@ -1585,6 +3911,7 @@
     const pitch = Math.max(-1.4, Math.min(1.4, look.pitch + (event.clientY - look.y) * perPixel));
     viewer.camera.setView({ orientation: { heading, pitch, roll: 0 } });
     if (view?.want) { view.want.heading = viewer.camera.heading; view.want.pitch = viewer.camera.pitch; }
+    look.moved = Math.max(look.moved, Math.abs(event.clientX - look.x), Math.abs(event.clientY - look.y));
     viewer.scene.requestRender();
     event.preventDefault();
     event.stopPropagation();
@@ -1592,6 +3919,8 @@
 
   const endLook = event => {
     if (!look || (event.pointerId !== undefined && event.pointerId !== look.id)) return;
+    // Remember a gesture that never turned the pano: the click that follows it is "take me there".
+    if (event.type === "pointerup") lookTap = { x: look.x, y: look.y, moved: look.moved, at: Date.now() };
     look = null;
     if (view?.entered && viewer?.scene?.canvas) viewer.scene.canvas.style.cursor = "grab";
     event.stopPropagation();
@@ -1605,6 +3934,26 @@
   for (const kind of ["click", "mousedown", "mouseup", "dblclick"]) {
     window.addEventListener(kind, event => {
       if (!event.isTrusted || !canvasEvent(event)) return;
+      // Clicking anywhere on the map other than an annotation clears the selection.
+      if (kind === "click") {
+        setSelectedBuilding(null);
+        emit("view-select-building", { id: null });
+        const tap = lookTap;
+        lookTap = null;
+        clearTimeout(aimTimer);
+        aimTimer = null;
+        // A single click that never turned the pano points at somewhere to go. A double click is the
+        // site's own zoom gesture, so the aim waits just long enough to learn which one it was.
+        if (tap && tap.moved <= 6 && event.detail < 2 && Date.now() - tap.at <= 1500) {
+          const at = groundUnderPixel(event.clientX, event.clientY);
+          if (at) {
+            aimTimer = setTimeout(() => {
+              aimTimer = null;
+              travel(core.bearing(view.lat, view.lng, at.lat, at.lng), at.east, at.north, WALK_STEP_M);
+            }, 240);
+          }
+        }
+      }
       event.stopPropagation();
       event.preventDefault();
     }, true);
@@ -1645,6 +3994,62 @@
   }
 
   // What the user sees: the mesh frame with the lens blended over it at the current opacity.
+  /* Draw the painted street names into a 2D canvas for the exported view: every character is
+   * placed on the road plane and scaled by its distance, so the saved image keeps the same
+   * perspective as the live pano. */
+  function drawPaintedRoadText(context, ratio) {
+    if (!roadState.size || !lens?.clientWidth) return;
+    const h = viewer.camera.heading, p = viewer.camera.pitch;
+    const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
+    const fwd = [sh * cp, ch * cp, sp], right = [ch, -sh, 0], up = [-sh * sp, -ch * sp, cp];
+    const fov = Number.isFinite(viewer.camera.frustum?.fov) ? viewer.camera.frustum.fov : Math.PI / 3;
+    const w = lens.clientWidth, ht = lens.clientHeight;
+    const [tanH, tanV] = lensTan(fov, w / Math.max(1, ht));
+    const focal = w / (2 * tanH);
+    const proj = (dx, dy, dz) => {
+      const z = fwd[0] * dx + fwd[1] * dy + fwd[2] * dz;
+      if (z <= 1.5) return null;
+      const nx = (right[0] * dx + right[1] * dy + right[2] * dz) / (z * tanH);
+      const ny = (up[0] * dx + up[1] * dy + up[2] * dz) / (z * tanV);
+      return [((nx + 1) / 2) * w, ((1 - ny) / 2) * ht, z];
+    };
+    const paint = (st, text, metres, offsetMetres, weight, alpha) => {
+      const chars = [...text];
+      if (!chars.length) return;
+      const step = metres * 1.25;
+      const runLen = Math.max(0, chars.length - 1) * step;
+      for (let i = 0; i < chars.length; i += 1) {
+        const t = -runLen / 2 + (i + 0.5) * step;
+        const cx = st.x + st.rE * t + st.rN * offsetMetres;
+        const cy = st.y + st.rN * t - st.rE * offsetMetres;
+        const pt = proj(cx, cy, st.z);
+        if (!pt) continue;
+        const ahead = proj(cx + st.rE * 0.5, cy + st.rN * 0.5, st.z);
+        const ang = ahead ? Math.atan2(ahead[1] - pt[1], ahead[0] - pt[0]) : 0;
+        const size = (metres / pt[2]) * focal;
+        // Same vertical foreshortening the CSS ground scene applies to the live paint.
+        const squash = Math.min(1, Math.max(0.08, (st.stretch * -st.z) / pt[2]));
+        context.save();
+        context.translate(pt[0] * ratio, pt[1] * ratio);
+        context.rotate(ang);
+        context.scale(1, squash);
+        context.font = `${weight} ${(size * ratio).toFixed(1)}px 'Microsoft JhengHei', 'Segoe UI', Arial, sans-serif`;
+        context.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+        context.shadowColor = "rgba(0, 0, 0, 0.45)";
+        context.shadowBlur = 6 * ratio;
+        context.fillText(chars[i], 0, 0);
+        context.restore();
+      }
+      context.shadowBlur = 0;
+    };
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    for (const st of roadState.values()) {
+      paint(st, st.nameTC, st.hw, 0, 700, 0.95);
+      paint(st, st.nameEN, st.hw * 0.52, st.hv * 0.5 + st.hw * 0.45, 600, 0.85);
+    }
+  }
+
   function snapshotView() {
     if (!attach()) throw new Error("Open3DHK's Cesium viewer is not ready.");
     viewer.scene.requestRender();
@@ -1658,6 +4063,41 @@
     if (view?.entered && lens && lens.style.display !== "none") {
       context.globalAlpha = view.alpha;
       context.drawImage(lens, 0, 0);
+      context.globalAlpha = 1;
+      placeOutline();
+      if (hl3dCanvas && hl3dCanvas.style.display !== "none") {
+        context.drawImage(hl3dCanvas, 0, 0, out.width, out.height);
+      }
+      // Include the floating building annotations in the saved rendered view.
+      const ratio = out.width / Math.max(1, lens.clientWidth);
+      for (const { b, sx, sy } of visibleLabels()) {
+        const x = sx * ratio, y = sy * ratio;
+        context.beginPath();
+        context.arc(x, y, 4 * ratio, 0, Math.PI * 2);
+        context.fillStyle = "#fff";
+        context.fill();
+        context.lineWidth = 2 * ratio;
+        context.strokeStyle = "#b26a00";
+        context.stroke();
+        const font = 12 * ratio;
+        context.font = `600 ${font}px 'Segoe UI', Arial, sans-serif`;
+        const width = Math.max(context.measureText(b.nameTC).width, context.measureText(b.nameEN).width) + 16 * ratio;
+        const height = 36 * ratio;
+        const bx = x - width / 2, by = y - height - 8 * ratio;
+        context.fillStyle = "rgba(255, 255, 255, 0.92)";
+        context.fillRect(bx, by, width, height);
+        context.strokeStyle = "rgba(178, 106, 0, 0.6)";
+        context.lineWidth = 1 * ratio;
+        context.strokeRect(bx, by, width, height);
+        context.fillStyle = "#10454f";
+        context.textAlign = "center";
+        context.fillText(b.nameTC, x, by + 15 * ratio);
+        context.fillStyle = "#5f6368";
+        context.fillText(b.nameEN, x, by + 30 * ratio);
+      }
+      // Include the street names painted on the road, with the same perspective the live view
+      // has (each character is placed and scaled on the ground plane).
+      if (view.roadsEnabled) drawPaintedRoadText(context, ratio);
     }
     emit("view-snapshot", {
       panoId: view?.panoId ?? null,
@@ -1687,6 +4127,8 @@
           enterView(message);
           break;
         case "view-leave": leaveView(); break;
+        case "walk-step": stepDir(Number(message.forward) || 0, Number(message.right) || 0, Number(message.metres) || WALK_STEP_M); break;
+        case "walk-clear": clearWalk(); break;
         case "view-alpha": setViewAlpha(message); break;
         case "view-remove":
           pendingEnter = null;
@@ -1696,6 +4138,9 @@
           break;
         case "capture-view": captureView(); break;
         case "view-snapshot": snapshotView(); break;
+        case "view-buildings": setBuildings(message); break;
+        case "view-roads": setRoads(message); break;
+        case "view-select-building": setSelectedBuilding(message.id); break;
         case "fly-to": {
           if (!attach()) throw new Error("Open3DHK's Cesium viewer is not ready.");
           const C = cesium();
